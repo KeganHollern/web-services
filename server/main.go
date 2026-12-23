@@ -76,9 +76,9 @@ func main() {
 	// are passed through so WebSocket handshakes keep working.
 	e.Pre(redirect.Subdomain())
 
-	// NOTE: nginx also restricts body size, this is just a second layer of protection
-	// to prevent large requests from hitting the server.
-	e.Use(middleware.BodyLimit("100M"))
+	// Requests only carry text (encrypted secrets, API calls), so reject anything
+	// large before it is read into memory.
+	e.Use(middleware.BodyLimit("10M"))
 
 	// Serve the RSS feed with the correct Content-Type. Go's default mime
 	// table maps .xml → text/xml, but feed readers expect application/rss+xml.
