@@ -40,7 +40,7 @@ func Register(api *echo.Group, store SecretStore) {
 			return echo.ErrBadRequest
 		}
 
-		slog.Info("request to store secret", slog.String("content", body.Content))
+		slog.Info("request to store secret", slog.Int("bytes", len(body.Content)))
 
 		id, err := store.Create(c.Request().Context(), body.Content)
 		if err != nil {
