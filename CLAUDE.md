@@ -60,12 +60,3 @@ Each API package (`secret`, `editor`) defines a store interface in `store.go` an
 - `.claude/hooks/typescript-check.sh` — on `.ts`/`.tsx` files: runs `tsc -b --noEmit` from the nearest tsconfig, filters output to the edited file, blocks with errors if any remain.
 
 Both are "block with feedback" — Claude will receive the errors and is expected to fix them before continuing. Don't disable or circumvent these without a reason.
-
-## Issue-driven automation (CI)
-
-[.github/workflows/claude.yml](.github/workflows/claude.yml) runs `anthropics/claude-code-action@v1` in two agent-mode jobs:
-
-- `auto-resolve-issue` fires when the repo owner opens an issue, OR when the repo owner comments `@claude` on an existing issue (re-trigger). It attempts to open a PR closing the issue, and labels that PR `claude`.
-- `pr-follow-up` fires on comments/reviews against `claude`-labeled PRs when the sender is the repo owner, and either pushes fixes or replies in-thread.
-
-All triggers are gated to the repo owner — non-owners cannot invoke Claude via this workflow. The `claude` label must exist in the repo — if missing, create it with `gh label create claude --color 5319E7`.
