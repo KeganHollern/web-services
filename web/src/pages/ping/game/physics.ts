@@ -1,4 +1,4 @@
-import { GRAVITY, H, W } from "./constants";
+import { GRAVITY } from "./constants";
 import type { Ball, GameState, Paddle } from "./types";
 
 export function applyPhysics(ball: Ball, dt: number): void {
@@ -25,7 +25,7 @@ export function checkCollision(state: GameState): boolean {
 export function checkGameOver(state: GameState): boolean {
     return (
         state.ball.pos.x < 0 ||
-        state.ball.pos.x > W ||
-        state.ball.pos.y > H
+        state.ball.pos.x > state.field.w ||
+        state.ball.pos.y > state.field.h
     );
 }

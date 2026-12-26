@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"log/slog"
@@ -70,8 +71,8 @@ func main() {
 		}
 	})
 
-	// Redirect known service subdomains (blog., secret., edit., swap.,
-	// share., ping.) to their canonical /<name>/ subpath on the apex.
+	// Redirect known service subdomains (blog., secret., edit., share.,
+	// ping.) to their canonical /<name>/ subpath on the apex.
 	// Runs before static serving and /api/* registration; /api/* paths
 	// are passed through so WebSocket handshakes keep working.
 	e.Pre(redirect.Subdomain())
@@ -145,8 +146,11 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	// PORT lets the server run without root during local development.
+	addr := ":" + cmp.Or(os.Getenv("PORT"), "80")
+
 	go func() {
-		if err := e.Start(":80"); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := e.Start(addr); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			slog.Error("failed to start server", "error", err)
 		}
 	}()

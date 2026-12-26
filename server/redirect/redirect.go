@@ -20,7 +20,6 @@ var knownSubdomains = map[string]string{
 	"secret":  "/secret",
 	"edit":    "/edit",
 	"rustpad": "/edit",
-	"swap":    "/swap",
 	"share":   "/share",
 	"ping":    "/ping",
 }

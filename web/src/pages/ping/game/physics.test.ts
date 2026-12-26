@@ -3,13 +3,14 @@ import {
     BALL_SIZE,
     BALL_SPEED,
     GRAVITY,
-    H,
     JUMP_VELOCITY,
-    W,
+    REFERENCE,
 } from "./constants";
 import { applyPhysics, checkCollision, checkGameOver } from "./physics";
-import { createInitialState } from "./state";
+import { createInitialState, fieldFor, resizeField } from "./state";
 import type { Ball } from "./types";
+
+const { w: W, h: H } = REFERENCE;
 
 function makeBall(): Ball {
     return {
@@ -136,5 +137,41 @@ describe("checkGameOver", () => {
         const state = createInitialState(0);
         state.ball.pos.y = -500;
         expect(checkGameOver(state)).toBe(false);
+    });
+});
+
+describe("field", () => {
+    it("keeps the same area on every screen and matches its shape", () => {
+        for (const [width, height] of [[1920, 1080], [390, 844], [844, 390], [3440, 1440]]) {
+            const field = fieldFor(width, height);
+            expect(field.w * field.h).toBeCloseTo(W * H, 3);
+            expect(field.w / field.h).toBeCloseTo(width / height, 6);
+            expect(field.w * field.scale).toBeCloseTo(width, 6);
+        }
+    });
+
+    it("ends the game at the edge of the field it is played on", () => {
+        const field = fieldFor(390, 844);
+        const state = createInitialState(0, field);
+        state.ball.pos.y = field.h - 1;
+        expect(checkGameOver(state)).toBe(false);
+        state.ball.pos.y = field.h + 1;
+        expect(checkGameOver(state)).toBe(true);
+    });
+
+    it("keeps a running game going when the screen is turned", () => {
+        const state = createInitialState(3, fieldFor(390, 844));
+        state.isPlaying = true;
+        state.score = 2;
+        const { w, h } = state.field;
+        state.ball.pos = { x: w / 4, y: h / 2 };
+        const turned = fieldFor(844, 390);
+        resizeField(state, turned);
+
+        expect(state.isPlaying && state.score === 2).toBe(true);
+        expect(state.ball.pos.x).toBeCloseTo(turned.w / 4);
+        expect(state.ball.pos.y).toBeCloseTo(turned.h / 2);
+        expect(state.rightPaddle.pos.x + state.rightPaddle.size.w).toBeLessThan(turned.w);
+        expect(state.rightPaddle.pos.y + state.rightPaddle.size.h).toBeLessThanOrEqual(turned.h);
     });
 });

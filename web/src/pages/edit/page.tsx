@@ -1,163 +1,165 @@
-import { ConnectionStatus } from "@/components/connection-status";
-import { Editor } from "@/components/monaco-editor/editor";
-import { Header } from "@/components/page-header";
-import { PageMeta } from "@/components/page-meta";
-import { Button } from "@/components/ui/button";
-import { useLinkShare } from "@/context/linkshare-provider";
-import { collabDebug, useCollaborativeEditor } from "@/hooks/use-collaborative-editor";
-import { Link } from "lucide-react";
-import type { Monaco } from "@monaco-editor/react";
 import type { editor } from "monaco-editor";
+import { useEffect, useState } from "react";
+import { useLocation, useNavigate } from "react-router";
 import { MonacoBinding } from "y-monaco";
-import { useCallback, useEffect, useState } from "react";
+
+import { BackLink } from "@/components/back-link";
+import { CopyButton } from "@/components/copy-button";
+import { Face } from "@/components/face";
+import { Editor } from "@/components/monaco-editor/editor";
+import { PageMeta } from "@/components/page-meta";
+import { useCollaborativeEditor, type CollaborativeEditor } from "@/hooks/use-collaborative-editor";
+import "@/styles/poster.css";
 import "@/styles/y-remote-cursors.css";
 
-function getDocIdFromHash(): string | null {
-    const hash = window.location.hash;
-    if (!hash || hash === "#") return null;
-    return hash.slice(1);
-}
+import "./edit.css";
+import { cursorStyles, readPeople, type Person } from "./people";
+import { Screen } from "./screen";
+import { useView } from "./use-view";
 
-function generateDocId(): string {
-    const bytes = crypto.getRandomValues(new Uint8Array(4));
-    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-}
+const createDocId = () =>
+    Array.from(crypto.getRandomValues(new Uint8Array(4)), (byte) => byte.toString(16).padStart(2, "0")).join("");
 
 export function EditPage() {
-    const [docId, setDocId] = useState(getDocIdFromHash);
-    const { shareLink } = useLinkShare();
+    const { hash } = useLocation();
+    const navigate = useNavigate();
+    const [fresh] = useState(createDocId);
+    const docId = hash.slice(1) || fresh;
+
+    useEffect(() => {
+        // Replaces the address without a document, or Back would bring you there and straight into a new one.
+        if (!hash) navigate({ hash: fresh }, { replace: true });
+    }, [hash, fresh, navigate]);
+
     const collab = useCollaborativeEditor(docId);
-    const [editorInstance, setEditorInstance] = useState<editor.IStandaloneCodeEditor | null>(null);
-
-    useEffect(() => {
-        if (!docId) {
-            const id = generateDocId();
-            window.location.hash = id;
-            setDocId(id);
-        }
-    }, [docId]);
-
-    useEffect(() => {
-        const onHashChange = () => setDocId(getDocIdFromHash());
-        window.addEventListener("hashchange", onHashChange);
-        return () => window.removeEventListener("hashchange", onHashChange);
-    }, []);
-
-    const handleEditorMount = useCallback(
-        (editorInstance: editor.IStandaloneCodeEditor, _monaco: Monaco) => {
-            collabDebug('editor ref captured from onMount');
-            setEditorInstance(editorInstance);
-        },
-        [],
-    );
-
-    useEffect(() => {
-        collabDebug('collab hook result changed', { hasCollab: !!collab });
-    }, [collab?.ytext, collab?.awareness]);
-
-    useEffect(() => {
-        if (!editorInstance || !collab) return;
-        collabDebug('MonacoBinding creating');
-        const binding = new MonacoBinding(
-            collab.ytext,
-            editorInstance.getModel()!,
-            new Set([editorInstance]),
-            collab.awareness,
-        );
-
-        // Patch _rerenderDecorations to debounce via requestAnimationFrame.
-        // y-monaco calls deltaDecorations synchronously from awareness change
-        // handlers, which can fire during model content changes and cause
-        // Monaco to throw "Invoking deltaDecorations recursively".
-        const original = (binding as any)._rerenderDecorations;
-        if (typeof original === 'function') {
-            let rafId: number | null = null;
-            (binding as any)._rerenderDecorations = () => {
-                if (rafId !== null) return;
-                rafId = requestAnimationFrame(() => {
-                    rafId = null;
-                    original.call(binding);
-                });
-            };
-            collabDebug('MonacoBinding _rerenderDecorations patched');
-        }
-
-        return () => {
-            collabDebug('MonacoBinding destroying');
-            binding.destroy();
-        };
-    }, [collab?.ytext, collab?.awareness, editorInstance]);
-
-    // Inject per-clientID CSS rules for remote cursor colors/names
-    useEffect(() => {
-        const awareness = collab?.awareness;
-        if (!awareness) return;
-
-        const styleEl = document.createElement('style');
-        styleEl.id = 'y-remote-cursor-colors';
-        document.head.appendChild(styleEl);
-
-        const updateStyles = () => {
-            const localID = awareness.clientID;
-            const rules: string[] = [];
-            awareness.getStates().forEach((state, clientID) => {
-                if (clientID === localID) return;
-                const user = state.user;
-                if (!user?.color) return;
-                const color = user.color;
-                rules.push(
-                    `.yRemoteSelection-${clientID} { background-color: ${color}33; }`,
-                    `.yRemoteSelectionHead-${clientID} { border-color: ${color}; background-color: ${color}; }`,
-                    `.yRemoteSelectionHead-${clientID}::after { content: "${user.name || 'Anonymous'}"; background-color: ${color}; }`,
-                );
-            });
-            styleEl.textContent = rules.join('\n');
-        };
-
-        updateStyles();
-        awareness.on('change', updateStyles);
-
-        return () => {
-            awareness.off('change', updateStyles);
-            styleEl.remove();
-        };
-    }, [collab?.awareness]);
-
-    const breadcrumbs = [{ label: "Editor" }];
-
-    if (!docId) {
-        return null;
-    }
+    const [instance, setInstance] = useState<editor.IStandaloneCodeEditor | null>(null);
+    useBinding(instance, collab);
+    const people = usePeople(collab?.awareness);
+    const view = useView(instance, collab);
 
     return (
-        <>
+        <div className="poster edit">
             <PageMeta
                 title="Collaborative editor"
                 description="Real-time collaborative markdown editing in the browser. Share a link to edit together."
             />
-            <Header breadcrumbItems={breadcrumbs}>
-                <ConnectionStatus status={collab?.status ?? 'connecting'} lastUpdate={collab?.lastUpdate ?? null} />
-                <Button
-                    onClick={() =>
-                        shareLink(
-                            "Share Editor",
-                            "Share this link to collaborate on this document.",
-                            window.location.href,
-                        )
-                    }
-                >
-                    <Link /> Share
-                </Button>
-            </Header>
-            <main className="flex flex-1 flex-col overflow-hidden">
-                <div className="flex-1 flex justify-center items-center w-full">
-                    <Editor
-                        content=""
-                        language="markdown"
-                        onEditorMount={handleEditorMount}
-                    />
+            <header className="edit-top">
+                <div className="edit-face">
+                    <BackLink to="/" className="edit-home">
+                        Home
+                    </BackLink>
+                    <Face>
+                        <Screen {...view} />
+                    </Face>
                 </div>
+                <h1>Editor</h1>
+                <div className="edit-side">
+                    <p>Anyone with this link can type here with you. It&apos;s gone a day after the last person leaves.</p>
+                    <CopyButton text={`${window.location.origin}/edit#${docId}`} className="poster-button">
+                        Copy link
+                    </CopyButton>
+                </div>
+                <People people={people} status={collab?.status ?? "connecting"} />
+            </header>
+            <main className="edit-text">
+                <Editor language="markdown" label="Document" onMount={setInstance} />
             </main>
-        </>
+        </div>
     );
+}
+
+const SHOWN = 5;
+
+function People({ people, status }: { people: Person[]; status: CollaborativeEditor["status"] }) {
+    // It drops to "connecting" on every new try, so that alone doesn't mean it's the first one.
+    const [wasConnected, setWasConnected] = useState(false);
+    if (status === "connected" && !wasConnected) setWasConnected(true);
+
+    const connected = status === "connected";
+    const lost = !connected && wasConnected;
+
+    return (
+        <div className="edit-people">
+            <p role="status" data-lost={lost || undefined}>
+                {connected ? "Connected" : lost ? "Connection lost. Keep typing, it's sent when you're back." : "Connecting"}
+            </p>
+            {connected && (
+                <ul aria-label="In this document">
+                    {people.slice(0, SHOWN).map((person) => (
+                        <li key={person.id}>
+                            <span className="edit-color" style={{ background: person.you ? "var(--red)" : person.color }} aria-hidden />
+                            {person.you ? `You, as ${person.name}` : person.name}
+                        </li>
+                    ))}
+                    {people.length > SHOWN && <li>and {people.length - SHOWN} more</li>}
+                </ul>
+            )}
+        </div>
+    );
+}
+
+/** Everyone in the document, and the colors of their cursors in the text. */
+function usePeople(awareness: CollaborativeEditor["awareness"] | undefined): Person[] {
+    const [people, setPeople] = useState<Person[]>([]);
+
+    useEffect(() => {
+        if (!awareness) return;
+        const styles = document.createElement("style");
+        document.head.append(styles);
+        let known = "";
+        // It also changes with every move of a cursor, which isn't news here.
+        const update = () => {
+            const now = readPeople(awareness);
+            const next = JSON.stringify(now);
+            if (next === known) return;
+            known = next;
+            styles.textContent = cursorStyles(now);
+            setPeople(now);
+        };
+        update();
+        // When someone leaves, the server has everyone say hello again. Waiting a moment keeps the names from blinking.
+        let timer = 0;
+        const updateSoon = () => {
+            window.clearTimeout(timer);
+            timer = window.setTimeout(update, 100);
+        };
+        awareness.on("change", updateSoon);
+        return () => {
+            window.clearTimeout(timer);
+            awareness.off("change", updateSoon);
+            styles.remove();
+        };
+    }, [awareness]);
+
+    return people;
+}
+
+/** Ties the editor to the shared document. */
+function useBinding(instance: editor.IStandaloneCodeEditor | null, collab: CollaborativeEditor | null) {
+    const ytext = collab?.ytext;
+    const awareness = collab?.awareness;
+
+    useEffect(() => {
+        const model = instance?.getModel();
+        if (!instance || !model || !ytext || !awareness) return;
+        const binding = new MonacoBinding(ytext, model, new Set([instance]), awareness);
+
+        // y-monaco redraws the cursors at once when someone moves, which can be in the middle of a change to the text.
+        // Monaco then throws "Invoking deltaDecorations recursively", so it waits for the next frame.
+        const inner = binding as unknown as { _rerenderDecorations?: () => void };
+        const redraw = inner._rerenderDecorations;
+        let frame = 0;
+        if (redraw) {
+            inner._rerenderDecorations = () => {
+                frame ||= requestAnimationFrame(() => {
+                    frame = 0;
+                    redraw.call(binding);
+                });
+            };
+        }
+        return () => {
+            cancelAnimationFrame(frame);
+            binding.destroy();
+        };
+    }, [instance, ytext, awareness]);
 }

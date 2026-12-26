@@ -1,10 +1,15 @@
-import { H, PADDLE_ANIM_DURATION, PADDLE_SHRINK_FACTOR } from "./constants";
-import type { Paddle } from "./types";
+import { BALL_SPEED, CLIMB_PACE, PADDLE_ANIM_DURATION, PADDLE_SHRINK_FACTOR } from "./constants";
+import type { Paddle, Size } from "./types";
 
-export function setPaddleAnimation(paddle: Paddle, now: number): void {
+/** Shrinks a paddle that was just hit and sends it to a new spot the ball can still reach from the other one. */
+export function setPaddleAnimation(paddle: Paddle, other: Paddle, field: Size, now: number): void {
     const newH = paddle.size.h * PADDLE_SHRINK_FACTOR;
-    const maxY = Math.max(0, H - newH);
-    const newY = Math.random() * maxY;
+    const reach = (field.w / BALL_SPEED) * CLIMB_PACE;
+    const across = other.pos.y + (other.size.h - newH) / 2;
+    const maxY = Math.max(0, field.h - newH);
+    const top = Math.min(maxY, Math.max(0, across - reach));
+    const bottom = Math.max(0, Math.min(maxY, across + reach));
+    const newY = top + Math.random() * (bottom - top);
 
     paddle.anim.start_time = now;
     paddle.anim.start_y = paddle.pos.y;

@@ -25,6 +25,5 @@ Output is written to `dist/`, which the Go server serves as a static SPA.
 | blog | `/blog` | Personal blog powered by MDX |
 | secret | `/secret` | Zero-trust secret sharing with client-side encryption |
 | edit | `/edit` | Collaborative markdown editor |
-| swap | `/swap` | Fee-less Uniswap frontend + Aave lending |
 | share | `/share` | Zero-trust P2P screen sharing via WebRTC |
 | ping | `/ping` | Ping game (WIP) |

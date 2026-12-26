@@ -1,0 +1,64 @@
+.lost {
+    --face: min(50svh, 62vw);
+    display: flex;
+    flex-direction: column;
+    min-block-size: 100svh;
+    inline-size: 100%;
+
+    main {
+        padding: 0 1rem 2rem;
+    }
+
+    h1 {
+        --fit-max: 3000%;
+        font-size: 1.5rem;
+        font-weight: 400;
+    }
+
+    p {
+        margin-block: 1.5rem 1.25rem;
+        font: 400 1.375rem/1.35 var(--body-font);
+        text-transform: none;
+        overflow-wrap: anywhere;
+    }
+}
+
+.lost-face {
+    position: relative;
+    block-size: var(--face);
+    /* Below Home, which would lie on a lens otherwise. */
+    margin-block-start: 1.5rem;
+}
+
+.lost-home {
+    position: absolute;
+    z-index: 1;
+    inset-block-start: -1rem;
+    inset-inline-start: 1rem;
+}
+
+.lost-wide {
+    display: none;
+}
+
+@media (width >= 60rem) {
+    .lost main {
+        padding-inline: 2rem;
+    }
+
+    .lost-face {
+        margin-block-start: 0;
+    }
+
+    .lost-home {
+        inset: 0.75rem auto auto 2rem;
+    }
+
+    .lost-wide {
+        display: block;
+    }
+
+    .lost-narrow {
+        display: none;
+    }
+}

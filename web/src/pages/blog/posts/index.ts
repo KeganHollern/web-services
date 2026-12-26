@@ -56,3 +56,6 @@ export const Modules = Object.entries(_modules).map(([filePath, importFn]): Post
     }
 }).filter((module) => module.metadata.visible && module.metadata.slug !== "" && module.metadata.description !== "" && module.metadata.description !== "")
     .sort((a, b) => b.metadata.date.localeCompare(a.metadata.date))
+
+/** A post's cover art, in one of the widths the build makes. */
+export const cover = (slug: string, width: 384 | 768 | 1280 = 1280) => `/blog/${slug}/cover-${width}.webp`;

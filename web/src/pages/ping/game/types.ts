@@ -29,6 +29,8 @@ export interface Paddle {
 }
 
 export interface GameState {
+    /** The field, in the same units as everything on it. */
+    field: Size;
     ball: Ball;
     leftPaddle: Paddle;
     rightPaddle: Paddle;

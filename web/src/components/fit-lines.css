@@ -1,0 +1,20 @@
+.fit-lines {
+    display: grid;
+    gap: 0.09em;
+    font-size: 5rem;
+    line-height: 0.82;
+    text-fit: grow per-line-all var(--fit-max, 900%);
+
+    > span {
+        display: block;
+        white-space: nowrap;
+        text-box: trim-both cap alphabetic;
+    }
+
+    @supports not (text-fit: grow per-line-all) {
+        > span {
+            inline-size: fit-content;
+            font-size: min(var(--fit, 1) * 1em, var(--fit-max, 900%));
+        }
+    }
+}

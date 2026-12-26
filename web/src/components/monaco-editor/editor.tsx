@@ -1,127 +1,55 @@
-import { DarkTheme, LightTheme, SystemTheme, useTheme } from '@/context/theme-provider';
-import { loader, Editor as MonacoEditor, type Monaco } from '@monaco-editor/react';
-import { Loader } from 'lucide-react';
-import type { editor } from 'monaco-editor';
-import { useEffect, useRef } from 'react';
-import * as constants from "./constants";
+import { Editor as MonacoEditor, loader, type Monaco } from "@monaco-editor/react";
+import type { editor } from "monaco-editor";
 
-
-export type CodeEditor = editor.IStandaloneCodeEditor | null;
+import { ASMLanguageDefinition, SQFLanguageDefinition } from "./constants";
+import { poster } from "./theme";
 
 type EditorProps = {
-    ref?: React.RefObject<CodeEditor>
-    readonly?: boolean
-    content?: string
-    onSave?(): void
-    onEditorMount?(editor: editor.IStandaloneCodeEditor, monaco: Monaco): void
-    className?: string
-    minimap?: boolean
-    language?: string
-    wordwrap?: boolean
-    fontSize?: number
-}
+    language: string;
+    /** Read out for people who can't see the page. */
+    label: string;
+    onMount: (editor: editor.IStandaloneCodeEditor) => void;
+};
 
-loader.init().then((monacoInstance) => {
-    monacoInstance.languages.register({ id: 'sqf' });
-    monacoInstance.languages.setMonarchTokensProvider('sqf', constants.SQFLanguageDefinition);
+loader.init().then((monaco) => {
+    monaco.languages.register({ id: "sqf" });
+    monaco.languages.setMonarchTokensProvider("sqf", SQFLanguageDefinition);
 
-    monacoInstance.languages.register({ id: 'asm' });
-    monacoInstance.languages.setMonarchTokensProvider('asm', constants.ASMLanguageDefinition);
+    monaco.languages.register({ id: "asm" });
+    monaco.languages.setMonarchTokensProvider("asm", ASMLanguageDefinition);
 });
 
-export function Editor({
-    ref,
-    readonly = false,
-    content = constants.DEFAULT_CONTENT,
-    onSave,
-    onEditorMount,
-    className = "w-full h-full relative",
-    minimap = false,
-    language = "markdown",
-    wordwrap = true,
-    fontSize = 16,
+const defineTheme = (monaco: Monaco) => monaco.editor.defineTheme("poster", poster);
 
-}: EditorProps) {
-    const editorRef = useRef<CodeEditor>(null);
-    const containerRef = useRef<HTMLDivElement>(null);
-    const { theme } = useTheme();
-
-    // these two functions to ensure editor shrinks with browser
-    useEffect(() => {
-        if (!containerRef.current || !editorRef.current) return;
-
-        const resizeObserver = new ResizeObserver(() => {
-            if (editorRef.current) {
-                editorRef.current.layout();
-            }
-        });
-
-        resizeObserver.observe(containerRef.current);
-
-        return () => {
-            resizeObserver.disconnect();
-        };
-    }, []);
-
-    const handleEditorDidMount = (editor: editor.IStandaloneCodeEditor, _monaco: Monaco) => {
-        editorRef.current = editor;
-        if (ref) {
-            ref.current = editor;
-        }
-
-        if (onSave) {
-            editor.addCommand(_monaco.KeyMod.CtrlCmd | _monaco.KeyCode.KeyS, onSave)
-        }
-
-        if (onEditorMount) {
-            onEditorMount(editor, _monaco);
-        }
-
-        // ensure initial layout is correct
-        editor.layout();
-    };
-
-
-    // applies theme to editor
-    const handleEditorWillMount = (monaco: Monaco) => {
-        monaco.editor.defineTheme(DarkTheme, constants.flexokiThemeDark);
-        monaco.editor.defineTheme(LightTheme, constants.flexokiThemeLight);
-
-        const systemTheme = window.matchMedia("(prefers-color-scheme: dark)")
-            .matches
-            ? constants.flexokiThemeDark
-            : constants.flexokiThemeLight
-
-        monaco.editor.defineTheme(SystemTheme, systemTheme);
+/** Fills its parent, which has to be positioned. */
+export function Editor({ language, label, onMount }: EditorProps) {
+    const mounted = (instance: editor.IStandaloneCodeEditor, monaco: Monaco) => {
+        onMount(instance);
+        // It measures letters once, so the cursor would drift if the font came in later.
+        document.fonts.ready.then(() => monaco.editor.remeasureFonts());
     };
 
     return (
-        <div className={className} ref={containerRef}>
-            <MonacoEditor
-                className='absolute inset-0'
-                theme={theme}
-                beforeMount={handleEditorWillMount}
-                onMount={handleEditorDidMount}
-                defaultLanguage={language}
-                options={{
-                    minimap: {
-                        enabled: minimap,
-                        size: "proportional",
-                        scale: 2,
-                    },
-                    fontFamily: '"Google Sans Code", monospace',
-                    fontSize: fontSize,
-                    wordWrap: wordwrap ? "on" : "off",
-                    padding: { top: 16 },
-                    lineNumbers: "on",
-                    automaticLayout: true,
-                    readOnly: readonly,
-                    scrollbar: {
-                        // alwaysConsumeMouseWheel: false,
-                    },
-                }}
-                loading={<Loader />}
-                defaultValue={content} />
-        </div >
+        <MonacoEditor
+            // This replaces its own styles, and it needs to be a flexbox to get its height.
+            wrapperProps={{ style: { position: "absolute", inset: 0, display: "flex" } }}
+            theme="poster"
+            defaultLanguage={language}
+            beforeMount={defineTheme}
+            onMount={mounted}
+            loading={null}
+            options={{
+                ariaLabel: label,
+                automaticLayout: true,
+                fontFamily: '"Google Sans Code", ui-monospace, monospace',
+                fontSize: 16,
+                hideCursorInOverviewRuler: true,
+                lineNumbersMinChars: 3,
+                minimap: { enabled: false },
+                // Room for the names over other people's cursors on the first line.
+                padding: { top: 24, bottom: 24 },
+                wordWrap: "on",
+            }}
+        />
     );
-};
+}

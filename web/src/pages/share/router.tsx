@@ -4,11 +4,11 @@ import { PageNotFound } from "@/pages/404/page";
 
 import { SharePage } from "./page";
 
-export function ShareRouter() {
+export default function ShareRouter() {
     return (
         <Routes>
             <Route path="/" element={<SharePage />} />
-            <Route path="*" element={<PageNotFound domain="lystic.dev/share" />} />
+            <Route path="*" element={<PageNotFound section="/share" />} />
         </Routes>
     );
 }

@@ -65,6 +65,8 @@ export async function createRoom(opts: SignalingClientOptions = {}): Promise<str
     return body.roomId;
 }
 
+const POLICY_VIOLATION = 1008;
+
 export class SignalingClient {
     private static readonly RECONNECT_BACKOFFS_MS = [500, 1000, 2000] as const;
 
@@ -153,7 +155,7 @@ export class SignalingClient {
         });
 
         ws.addEventListener("message", (ev) => this.handleMessage(ev));
-        ws.addEventListener("close", () => this.handleClose());
+        ws.addEventListener("close", (ev) => this.handleClose(ev));
         ws.addEventListener("error", () => {
             this.emit("error", { message: "websocket error" });
         });
@@ -191,8 +193,13 @@ export class SignalingClient {
         }
     }
 
-    private async handleClose(): Promise<void> {
+    private async handleClose(ev: CloseEvent): Promise<void> {
         if (this.intentionalClose) return;
+        // The server lets a third person in just to tell them the room is full. Trying again would go on forever.
+        if (ev.code === POLICY_VIOLATION) {
+            this.emit("close", { reason: ev.reason });
+            return;
+        }
 
         const backoffs = SignalingClient.RECONNECT_BACKOFFS_MS;
         while (this.reconnectAttempt < backoffs.length) {

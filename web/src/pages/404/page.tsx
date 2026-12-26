@@ -1,37 +1,53 @@
-import YouAreLost from "@/assets/you-are-lost.gif";
-import { Header } from "@/components/page-header";
+import { Link, useLocation } from "react-router";
+
+import youAreLost from "@/assets/you-are-lost.gif";
+import youAreLostStill from "@/assets/you-are-lost-still.webp";
+import { BackLink } from "@/components/back-link";
+import { Face } from "@/components/face";
+import { FitLines } from "@/components/fit-lines";
 import { PageMeta } from "@/components/page-meta";
+import "@/styles/poster.css";
 
-type PageNotFoundProps = {
-    domain?: string
-}
+import { readable } from "./readable";
+import "./lost.css";
 
-export function PageNotFound({ domain }: PageNotFoundProps) {
-    if (domain === undefined) {
-        domain = "lystic.dev"
-    }
+const WAYS_OUT = {
+    "/": "Take me home",
+    "/blog": "Take me to the blog",
+    "/secret": "Take me to Secret",
+    "/edit": "Take me to the Editor",
+    "/share": "Take me to Share",
+};
 
-    const breadcrumbs = [
-        { label: domain, href: `/` },
-        { label: "404" }
-    ];
+/** `section` is where the visitor was looking. The glasses play the scene the headline is from. */
+export function PageNotFound({ section = "/" }: { section?: keyof typeof WAYS_OUT }) {
+    const { pathname } = useLocation();
+    const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
     return (
-        <>
-            <PageMeta
-                title={`404 — ${domain}`}
-                description="Page not found."
-            />
-            <Header breadcrumbItems={breadcrumbs} />
-            <main className="flex flex-1 flex-col overflow-hidden">
-                <div className="flex-1 flex justify-center items-center w-full">
-                    <img
-                        src={YouAreLost}
-                        alt="Page Not Found"
-                        className="max-w-full max-h-full"
-                    />
+        <div className="poster lost">
+            <PageMeta title="Page not found" description="There's nothing here." />
+            {/* The server answers every address with this app, so search engines have to hear it from the page. */}
+            <meta name="robots" content="noindex" />
+            <div className="lost-face">
+                <BackLink to="/" className="lost-home">
+                    Home
+                </BackLink>
+                <Face src={still ? youAreLostStill : youAreLost} />
+            </div>
+            <main>
+                {/* Only one of them shows, depending on how wide the page is. */}
+                <div className="lost-wide">
+                    <FitLines as="h1" lines={["Well then you are lost!"]} />
                 </div>
+                <div className="lost-narrow">
+                    <FitLines as="h1" lines={["Well then", "you are lost!"]} />
+                </div>
+                <p>There&apos;s nothing at {readable(pathname)}</p>
+                <Link to={section} className="poster-button">
+                    {WAYS_OUT[section]}
+                </Link>
             </main>
-        </>
+        </div>
     );
 }

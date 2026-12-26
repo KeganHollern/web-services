@@ -295,9 +295,19 @@ export default defineConfig({
   server: {
     proxy: {
       '/api': {
-        target: "http://localhost",
+        target: process.env.API_TARGET ?? "http://localhost",
         changeOrigin: true,
-      }
+        ws: true,
+      },
+      // Blog covers live in Git LFS and their .webp sizes only exist after a build.
+      // Set COVERS_FROM=https://lystic.dev to borrow the live ones in dev.
+      ...(process.env.COVERS_FROM && {
+        '^/blog/.+/cover(-\\d+\\.webp|\\.png)$': {
+          target: process.env.COVERS_FROM,
+          changeOrigin: true,
+          rewrite: (url: string) => url.replace('cover.png', 'cover-768.webp'),
+        },
+      }),
     }
   }
 })

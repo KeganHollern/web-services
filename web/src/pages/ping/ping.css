@@ -1,0 +1,115 @@
+.ping {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    overflow: clip;
+    user-select: none;
+    -webkit-user-select: none;
+
+    /* In front of the words, so the ball flies over them. */
+    canvas {
+        position: absolute;
+        inset: 0;
+        inline-size: 100%;
+        block-size: 100%;
+        cursor: pointer;
+        touch-action: none;
+        -webkit-tap-highlight-color: transparent;
+    }
+
+    /* Clear of both paddles. */
+    main {
+        display: grid;
+        grid-template-columns: 1fr auto;
+        align-items: end;
+        gap: 1.25rem 2rem;
+        padding: 0 clamp(4rem, 5vw, 6rem) 1.75rem;
+    }
+
+    h1,
+    .ping-score {
+        font-size: min(42svh, 30vw);
+        font-weight: 400;
+        line-height: 0.82;
+        text-box: trim-both cap alphabetic;
+    }
+
+    h1 {
+        transition: color 0.3s;
+    }
+
+    .ping-score {
+        font-variant-numeric: tabular-nums;
+        text-align: end;
+    }
+
+    /* While you play, only the ball is red and only the score is bright. */
+    &[data-phase="playing"] h1 {
+        color: #35312c;
+    }
+
+    &[data-phase="over"] .ping-score {
+        color: var(--red);
+    }
+}
+
+.ping-hint {
+    font: 400 clamp(1.125rem, 1.6vw, 1.75rem) / 1.35 var(--body-font);
+    display: grid;
+    grid-area: 2 / 1;
+    text-transform: none;
+    text-wrap: pretty;
+
+    p {
+        grid-area: 1 / 1;
+        visibility: hidden;
+
+        &[data-on] {
+            visibility: visible;
+        }
+    }
+}
+
+.ping-best {
+    grid-area: 2 / 2;
+    font-size: clamp(1.5rem, 2.2vw, 2.5rem);
+    line-height: 1;
+    text-align: end;
+    white-space: nowrap;
+}
+
+/* At the top, where a thumb that is tapping to jump won't hit it. */
+.ping-home {
+    position: absolute;
+    z-index: 1;
+    inset-block-start: 0.75rem;
+    inset-inline-start: clamp(1.75rem, 5vw, 6rem);
+}
+
+@media (aspect-ratio < 1) {
+    .ping {
+        main {
+            gap: 0.875rem 1rem;
+            padding: 0 1.75rem 1.25rem;
+        }
+
+        h1,
+        .ping-score {
+            font-size: min(65vw, 33svh);
+        }
+
+        h1 {
+            grid-column: 1 / -1;
+        }
+
+        .ping-score {
+            text-align: start;
+        }
+    }
+
+    .ping-hint {
+        grid-area: 3 / 1 / auto / -1;
+    }
+}

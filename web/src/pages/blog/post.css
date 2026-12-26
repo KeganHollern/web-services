@@ -1,0 +1,277 @@
+@import url("https://fonts.googleapis.com/css2?family=Sofia+Sans:ital,wght@0,400;0,700;1,400;1,700&display=swap");
+
+.post {
+    min-block-size: 100svh;
+    inline-size: 100%;
+
+    article {
+        max-inline-size: 100rem;
+        margin-inline: auto;
+        padding-inline: 1rem;
+    }
+
+    h1 {
+        font-size: clamp(3.25rem, 1.5rem + 6.5vw, 8rem);
+        font-weight: 400;
+        line-height: 0.95;
+        overflow-wrap: anywhere;
+        text-wrap: balance;
+    }
+}
+
+.post-back {
+    margin: 0.75rem 1rem;
+}
+
+/* The whole picture, however short the screen is. Some are white, so every edge fades into the page. */
+.post-cover {
+    inline-size: min(100%, 68svh * 16 / 9);
+    block-size: auto;
+    aspect-ratio: 16 / 9;
+    object-fit: cover;
+    mask-image: linear-gradient(to right, transparent, #000 10% 90%, transparent),
+        linear-gradient(transparent, #000 12% 60%, transparent);
+    mask-composite: intersect;
+}
+
+.post-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0 1rem;
+    margin-block: 1.25rem 2.5rem;
+    color: var(--dim);
+    font: 400 1.25rem/1.6 var(--body-font);
+    text-transform: none;
+
+    time {
+        color: var(--cream);
+    }
+
+    a:hover {
+        color: var(--red);
+    }
+}
+
+.post-body {
+    min-block-size: 50svh;
+    font: 400 1.1875rem/1.65 "Sofia Sans", system-ui, sans-serif;
+    text-transform: none;
+    overflow-wrap: break-word;
+
+    /* Text keeps to a readable width, and code gets all the room there is. */
+    > * {
+        max-inline-size: 42rem;
+        margin-block: 1.25rem;
+    }
+
+    > .code,
+    > :has(> table) {
+        max-inline-size: none;
+        margin-block: 2rem;
+    }
+
+    /* Every post starts with its own title, which is already at the top of the page. */
+    > h1:first-child {
+        display: none;
+    }
+
+    p,
+    li,
+    blockquote {
+        text-wrap: pretty;
+    }
+
+    h1,
+    h2,
+    h3,
+    h4,
+    h5,
+    h6 {
+        margin-block: 3rem 1rem;
+        font-family: "League Gothic", Impact, sans-serif-condensed, "Arial Narrow", sans-serif;
+        font-size: 2rem;
+        font-weight: 400;
+        line-height: 1;
+        text-transform: uppercase;
+        text-wrap: balance;
+    }
+
+    h1 {
+        font-size: 3.5rem;
+    }
+
+    h2 {
+        font-size: 3rem;
+    }
+
+    h3 {
+        font-size: 2.5rem;
+    }
+
+    a {
+        text-decoration: underline;
+        text-decoration-color: var(--red);
+        text-decoration-thickness: 2px;
+        text-underline-offset: 0.2em;
+
+        &:hover {
+            color: var(--red);
+        }
+    }
+
+    ul,
+    ol {
+        padding-inline-start: 1.5rem;
+    }
+
+    ul {
+        list-style: disc;
+    }
+
+    ol {
+        list-style: decimal;
+    }
+
+    li {
+        margin-block-start: 0.5rem;
+
+        &::marker {
+            color: var(--red);
+        }
+
+        &:has(> [role="checkbox"]) {
+            list-style: none;
+        }
+    }
+
+    blockquote {
+        margin-block: 2.5rem;
+        padding-inline-start: 2rem;
+        font-size: 1.5rem;
+        line-height: 1.4;
+
+        > * + * {
+            margin-block-start: 1rem;
+        }
+    }
+
+    hr {
+        margin-block: 3rem;
+        border: 0;
+        border-block-start: 2px solid var(--rule);
+    }
+
+    table {
+        font-size: 1rem;
+    }
+
+    [role="checkbox"] {
+        border-color: var(--dim);
+        opacity: 1;
+    }
+
+    :not(pre) > code {
+        padding: 0.125em 0.35em;
+        background: var(--muted);
+        font: 400 0.875em/1 "Google Sans Code", ui-monospace, monospace;
+        overflow-wrap: anywhere;
+    }
+}
+
+.post-image {
+    margin-block: 2.5rem;
+
+    button {
+        display: block;
+        inline-size: 100%;
+        cursor: zoom-in;
+    }
+
+    img {
+        max-inline-size: 100%;
+        block-size: auto;
+    }
+
+    &.mx-auto img {
+        margin-inline: auto;
+    }
+
+    &.ml-auto img {
+        margin-inline-start: auto;
+    }
+
+    figcaption {
+        margin-block-start: 0.75rem;
+        color: var(--dim);
+        font: 400 1.125rem/1.35 var(--body-font);
+    }
+
+    &.mx-auto figcaption {
+        text-align: center;
+    }
+}
+
+.post-youtube {
+    inline-size: 100%;
+    block-size: auto;
+    aspect-ratio: 16 / 9;
+}
+
+.post-foot {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 0.5rem 2rem;
+    margin-block-start: 5rem;
+    padding: 1.25rem 1rem 2.5rem;
+    border-block-start: 2px solid var(--rule);
+    font-size: clamp(2.25rem, 1.5rem + 2.5vw, 4rem);
+    line-height: 1;
+
+    a:hover {
+        color: var(--red);
+    }
+}
+
+@media (width >= 60rem) {
+    .post article {
+        padding-inline: 2rem;
+    }
+
+    .post-back {
+        margin-inline: 2rem;
+    }
+
+    .post-foot {
+        padding-inline: 2rem;
+    }
+}
+
+/* Room for the date and tags in a column of their own, which stays put while you read. */
+@media (width >= 75rem) {
+    .post article {
+        display: grid;
+        grid-template-columns: 13rem minmax(0, 1fr);
+        column-gap: 3rem;
+
+        > picture,
+        > h1 {
+            grid-column: 1 / -1;
+        }
+
+        > h1 {
+            margin-block-end: 3rem;
+        }
+    }
+
+    .post-meta {
+        position: sticky;
+        inset-block-start: 2rem;
+        flex-direction: column;
+        align-items: start;
+        align-self: start;
+        margin-block: 1.25rem;
+    }
+}

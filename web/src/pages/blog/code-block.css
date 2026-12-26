@@ -1,0 +1,121 @@
+.code-view {
+    pre {
+        margin: 0;
+        padding: 1rem 1.25rem;
+        overflow: auto;
+        background: #161412;
+        color: #f0e7d6;
+        font: 400 0.9375rem/1.6 "Google Sans Code", ui-monospace, monospace;
+        tab-size: 4;
+
+        &:focus-visible {
+            outline: 2px solid var(--cream);
+            outline-offset: -2px;
+        }
+    }
+
+    code {
+        font: inherit;
+    }
+
+    /* Drawn here so it isn't part of what you copy. */
+    &[data-shell] .line::before {
+        content: "$ ";
+        color: var(--dim);
+        user-select: none;
+        -webkit-user-select: none;
+    }
+}
+
+.code {
+    position: relative;
+
+    &[data-folded] > .code-view {
+        position: relative;
+
+        pre {
+            max-block-size: 28rem;
+            overflow-y: hidden;
+        }
+
+        &::after {
+            content: "";
+            position: absolute;
+            inset: auto 0 0;
+            block-size: 6rem;
+            background: linear-gradient(transparent, #161412);
+            pointer-events: none;
+        }
+    }
+
+    /* Stays in reach while you read a long block. */
+    &[data-open] > .code-tools {
+        position: sticky;
+        inset-block-end: 0;
+        background: var(--ink);
+    }
+}
+
+.code-tools {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 1.5rem;
+
+    button {
+        min-block-size: 2.25rem;
+        color: var(--dim);
+        font: 400 1.125rem/1 var(--body-font);
+        cursor: pointer;
+
+        &:hover {
+            color: var(--red);
+        }
+
+        &:focus-visible {
+            outline: 2px solid var(--cream);
+            outline-offset: 2px;
+        }
+
+        &[data-result],
+        &.code-fold {
+            color: var(--cream);
+        }
+
+        &.code-fold:hover {
+            color: var(--red);
+        }
+    }
+}
+
+/* With a mouse, the buttons wait until you point at the code or tab to them. */
+@media (hover: hover) {
+    .code > .code-tools button:not(.code-fold, [data-result]) {
+        opacity: 0;
+    }
+
+    .code:hover > .code-tools button,
+    .code:focus-within > .code-tools button {
+        opacity: 1;
+    }
+}
+
+@media (pointer: coarse) {
+    .code-tools button {
+        min-block-size: 44px;
+    }
+}
+
+.code-full {
+    inline-size: min(94vw, 90rem);
+    max-inline-size: none;
+
+    .code-view pre {
+        max-block-size: 84svh;
+        padding-block: 3rem 1.5rem;
+        font-size: 1rem;
+    }
+
+    .code-tools {
+        padding-inline: 1.25rem;
+    }
+}

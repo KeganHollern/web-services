@@ -92,7 +92,10 @@ export async function encryptSecret(decrypted: string, key: string): Promise<str
         combined.set(iv, salt.length);
         combined.set(encryptedArray, salt.length + iv.length);
 
-        const encryptedBase64 = btoa(String.fromCharCode(...combined));
+        // One byte at a time, because spreading a long secret into one call is more than the browser allows.
+        let binary = "";
+        for (const byte of combined) binary += String.fromCharCode(byte);
+        const encryptedBase64 = btoa(binary);
         if (!encryptedBase64) {
             throw new Error("Encryption resulted in empty content");
         }

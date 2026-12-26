@@ -1,0 +1,39 @@
+.lens-glint {
+    opacity: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    .lens-shot {
+        animation: lens-sweep 0.42s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    [data-quick] .lens-shot {
+        animation-duration: 0.14s;
+    }
+
+    .lens-glint {
+        animation: lens-glint 0.6s ease-out;
+    }
+
+    [data-quick] .lens-glint {
+        animation: none;
+    }
+}
+
+@keyframes lens-sweep {
+    from {
+        transform: translateX(260px);
+    }
+}
+
+@keyframes lens-glint {
+    from {
+        opacity: 0.35;
+        transform: translateX(-60px);
+    }
+
+    to {
+        opacity: 0;
+        transform: translateX(260px);
+    }
+}

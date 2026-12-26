@@ -1,0 +1,87 @@
+.blog {
+    --face: 44svh;
+    min-block-size: 100svh;
+    inline-size: 100%;
+    padding-block-end: 6rem;
+
+    main {
+        padding-inline: 1rem;
+    }
+
+    .poster-row strong {
+        font-size: clamp(2.25rem, 1.25rem + 3.6vw, 5.5rem);
+    }
+
+    /* Pointing at a post already marks it as the one being read, so there's never a second red one. */
+    .poster-row:not([data-reading]) strong {
+        color: inherit;
+    }
+}
+
+.blog-home {
+    position: absolute;
+    z-index: 1;
+    inset-block-start: 0.75rem;
+    inset-inline-start: 1rem;
+}
+
+.blog-top {
+    display: grid;
+    gap: 1.25rem 3rem;
+    padding-block-end: 2rem;
+
+    h1 {
+        font-size: clamp(8rem, 4rem + 11vw, 16rem);
+        font-weight: 400;
+        line-height: 0.82;
+        text-box: trim-both cap alphabetic;
+    }
+
+    nav {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0 1.125rem;
+        color: var(--dim);
+        font-size: clamp(1.5rem, 1.125rem + 1.2vw, 2.25rem);
+        line-height: 1.2;
+    }
+
+    nav a {
+        &:hover {
+            color: var(--cream);
+        }
+
+        &[aria-current] {
+            color: var(--red);
+        }
+    }
+}
+
+.blog-empty {
+    padding-block: 2rem;
+    font: 400 1.375rem/1.35 var(--body-font);
+    text-transform: none;
+}
+
+@media (pointer: coarse) {
+    .blog-top nav a {
+        display: inline-flex;
+        align-items: center;
+        min-block-size: 44px;
+    }
+}
+
+@media (width >= 60rem) {
+    .blog main {
+        padding-inline: 2rem;
+    }
+
+    .blog-home {
+        inset-inline-start: 2rem;
+    }
+
+    .blog-top {
+        grid-template-columns: auto 1fr;
+        align-items: end;
+    }
+}

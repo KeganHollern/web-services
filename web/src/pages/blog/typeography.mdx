@@ -126,3 +126,47 @@ split with space
 
 and with\
 linebreak
+
+---
+
+# Code
+
+A shell block gets a prompt in front of every line, which isn't copied:
+
+```bash
+cd /etc
+sudo nano rc.local
+```
+
+```sqf
+// SQF has its own grammar, in sqf-grammar.ts
+#define MAX_UNITS 10
+params ["_unit", "_damage"];
+private _near = nearestObjects [_unit, ["Man"], 50];
+{
+    if (!isNull _x && {alive _x}) then {
+        _x setDamage (damage _x + _damage);
+        MyMod_hits = MyMod_hits + 1;
+    };
+} forEach _near;
+/* commands work in any case */
+SYSTEMCHAT format ["%1 hit", count _near];
+```
+
+A language Shiki doesn't know stays plain:
+
+```nonsense
+hello <b>world</b> & "friends"
+```
+
+# Images
+
+![captioned](/og-image.png "a caption from the title")
+
+[caption id="old" align="alignleft"]![old caption](/og-image.png) a caption from WordPress[/caption]
+
+# Media
+
+<YouTube id="Na_HokQ6vYc" />
+
+<VideoPlayer src="/missing.mp4" />

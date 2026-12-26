@@ -1,13 +1,14 @@
+import { Route, Routes } from "react-router";
 
 import { PageNotFound } from "@/pages/404/page";
-import { Route, Routes } from "react-router";
+
 import { EditPage } from "./page";
 
-export function EditRouter() {
+export default function EditRouter() {
     return (
         <Routes>
             <Route path="/" element={<EditPage />} />
-            <Route path="*" element={<PageNotFound domain="lystic.dev/edit" />} />
+            <Route path="*" element={<PageNotFound section="/edit" />} />
         </Routes>
-    )
+    );
 }

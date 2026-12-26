@@ -210,6 +210,28 @@ describe("SignalingClient", () => {
         }
     });
 
+    it("gives up right away when the room is full", async () => {
+        const sockets: MockWebSocket[] = [];
+        const client = new SignalingClient(generateRoomKey(), {
+            baseUrl: "http://localhost",
+            wsFactory: (url) => {
+                const s = new MockWebSocket(url);
+                sockets.push(s);
+                return s as unknown as WebSocket;
+            },
+        });
+        const reconnecting = vi.fn();
+        const closed = vi.fn();
+        client.on("reconnecting", reconnecting);
+        client.on("close", closed);
+
+        await client.connect("r");
+        sockets[0].fire("close", { code: 1008, reason: "room full" });
+
+        expect(closed).toHaveBeenCalledWith({ reason: "room full" });
+        expect(reconnecting).not.toHaveBeenCalled();
+    });
+
     it("decrypts incoming message envelopes before emitting", async () => {
         const key = generateRoomKey();
         // Build a payload encrypted with the same key the client holds.

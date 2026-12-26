@@ -1,0 +1,163 @@
+/* The document gets all the room there is, and scrolls on its own. */
+.edit {
+    --face: 20svh;
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr);
+    inline-size: 100%;
+    block-size: 100dvh;
+
+    h1 {
+        font-size: clamp(4rem, 20vw, 5rem);
+        font-weight: 400;
+        line-height: 0.82;
+        text-box: trim-both cap alphabetic;
+    }
+}
+
+.edit-top {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: end;
+    gap: 0.75rem 1.25rem;
+    padding: 0 1rem 0.75rem;
+}
+
+.edit-face {
+    position: relative;
+    grid-column: 1 / -1;
+    block-size: var(--face);
+    /* Below Home, which would lie on a lens otherwise. */
+    margin: 1.5rem -1rem 0;
+}
+
+.edit-home {
+    position: absolute;
+    z-index: 1;
+    inset-block-start: -1rem;
+    inset-inline-start: 1rem;
+}
+
+.edit-side {
+    display: contents;
+
+    > p {
+        grid-column: 1 / -1;
+        max-inline-size: 34rem;
+        font: 400 1.125rem/1.3 var(--body-font);
+        text-transform: none;
+        text-wrap: pretty;
+    }
+
+    > .poster-button {
+        grid-area: 2 / 2;
+        justify-self: end;
+    }
+}
+
+.edit-people {
+    grid-column: 1 / -1;
+    color: var(--dim);
+    font: 400 1.0625rem/1.4 var(--body-font);
+    text-transform: none;
+
+    &,
+    ul {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.25rem 1.25rem;
+    }
+
+    li {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.4rem;
+    }
+
+    [role="status"] {
+        color: var(--cream);
+    }
+
+    [data-lost] {
+        color: var(--red);
+    }
+}
+
+.edit-color {
+    inline-size: 0.7rem;
+    block-size: 0.7rem;
+}
+
+/* The editor sets its own type, down to the letter. */
+.edit-text {
+    position: relative;
+    min-block-size: 0;
+    border-block-start: 1px solid var(--rule);
+    font-family: "Google Sans Code", ui-monospace, monospace;
+    text-transform: none;
+}
+
+.screen-caret {
+    animation: screen-caret 1.1s steps(1) infinite;
+}
+
+@keyframes screen-caret {
+    50% {
+        opacity: 0;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .screen-caret {
+        animation: none;
+    }
+}
+
+/* Side by side: the glasses, the title, and what goes with it. */
+@media (width >= 75rem) {
+    .edit {
+        --face: 27svh;
+
+        h1 {
+            font-size: calc(var(--face) * 0.62);
+        }
+    }
+
+    .edit-top {
+        grid-template: 1fr auto / auto auto minmax(0, 1fr);
+        gap: 0.75rem 1.75rem;
+        padding: 0 2rem 0 0;
+    }
+
+    .edit-face {
+        grid-area: 1 / 1 / -1 / 2;
+        /* The glasses, with some of the portrait around them. */
+        inline-size: calc(var(--face) * 476 / 172 + 4rem);
+        margin: 0;
+    }
+
+    .edit-home {
+        inset-block-start: 0.75rem;
+    }
+
+    .edit h1 {
+        grid-area: 1 / 2 / -1 / 3;
+        margin-block-end: 1.5rem;
+    }
+
+    .edit-side {
+        grid-area: 1 / 3;
+        display: grid;
+        justify-items: start;
+        gap: 0.75rem;
+
+        > .poster-button {
+            grid-area: auto;
+            justify-self: start;
+        }
+    }
+
+    .edit-people {
+        grid-area: 2 / 3;
+        margin-block-end: 1.25rem;
+    }
+}

@@ -40,7 +40,6 @@ func TestKnownSubdomainsRedirect(t *testing.T) {
 		{"edit.lystic.dev", "/doc/42", "https://lystic.dev/edit/doc/42"},
 		{"rustpad.lystic.dev", "/doc/42", "https://lystic.dev/edit/doc/42"},
 		{"rustpad.lystic.dev", "/", "https://lystic.dev/edit/"},
-		{"swap.lystic.dev", "/", "https://lystic.dev/swap/"},
 		{"share.lystic.dev", "/room", "https://lystic.dev/share/room"},
 		{"ping.lystic.dev", "/", "https://lystic.dev/ping/"},
 	}

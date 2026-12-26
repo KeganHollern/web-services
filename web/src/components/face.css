@@ -1,0 +1,20 @@
+.face {
+    display: block;
+    inline-size: 100%;
+    block-size: 100%;
+    mask-image: linear-gradient(transparent 4%, #000 26%, #000 70%, transparent 96%);
+}
+
+/*
+ * Keeps the glasses at the top while the page scrolls. The page sets --face, their height.
+ * Text slides away underneath, so the bottom edge has to be solid before it fades.
+ */
+.face-pinned {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 1;
+    display: block;
+    inline-size: 100%;
+    block-size: var(--face);
+    background: linear-gradient(var(--ink) 90%, transparent);
+}

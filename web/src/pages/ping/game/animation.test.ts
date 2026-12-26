@@ -1,12 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { animatePaddle, setPaddleAnimation } from "./animation";
 import {
-    H,
+    BALL_SPEED,
+    CLIMB_PACE,
     PADDLE_ANIM_DURATION,
     PADDLE_HEIGHT,
     PADDLE_SHRINK_FACTOR,
     PADDLE_WIDTH,
+    REFERENCE,
 } from "./constants";
+import { fieldFor } from "./state";
 import type { Paddle } from "./types";
 
 function makePaddle(y: number, h: number): Paddle {
@@ -26,7 +29,7 @@ function makePaddle(y: number, h: number): Paddle {
 describe("setPaddleAnimation", () => {
     it("records the current pose as start and shrinks height by PADDLE_SHRINK_FACTOR for end", () => {
         const paddle = makePaddle(100, PADDLE_HEIGHT);
-        setPaddleAnimation(paddle, 5);
+        setPaddleAnimation(paddle, makePaddle(100, PADDLE_HEIGHT), REFERENCE, 5);
 
         expect(paddle.anim.start_time).toBe(5);
         expect(paddle.anim.start_y).toBe(100);
@@ -39,9 +42,28 @@ describe("setPaddleAnimation", () => {
         const endH = PADDLE_HEIGHT * PADDLE_SHRINK_FACTOR;
 
         for (let i = 0; i < 50; i++) {
-            setPaddleAnimation(paddle, 1);
+            setPaddleAnimation(paddle, makePaddle(290, PADDLE_HEIGHT), REFERENCE, 1);
             expect(paddle.anim.end_y).toBeGreaterThanOrEqual(0);
-            expect(paddle.anim.end_y + endH).toBeLessThanOrEqual(H);
+            expect(paddle.anim.end_y + endH).toBeLessThanOrEqual(REFERENCE.h);
+        }
+    });
+});
+
+describe("paddle placement on a phone", () => {
+    const field = fieldFor(390, 844);
+
+    it("keeps the next paddle close enough to reach before the ball crosses", () => {
+        const reach = (field.w / BALL_SPEED) * CLIMB_PACE;
+        for (const y of [0, field.h / 2, field.h - PADDLE_HEIGHT]) {
+            const other = makePaddle(y, PADDLE_HEIGHT);
+            for (let i = 0; i < 50; i++) {
+                const paddle = makePaddle(0, PADDLE_HEIGHT);
+                setPaddleAnimation(paddle, other, field, 1);
+                const { end_y, end_h } = paddle.anim;
+                expect(end_y).toBeGreaterThanOrEqual(0);
+                expect(end_y + end_h).toBeLessThanOrEqual(field.h);
+                expect(Math.abs(end_y + end_h / 2 - (y + PADDLE_HEIGHT / 2))).toBeLessThanOrEqual(reach + 0.001);
+            }
         }
     });
 });

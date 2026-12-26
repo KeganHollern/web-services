@@ -1,0 +1,153 @@
+@import url("https://fonts.googleapis.com/css2?family=League+Gothic&family=Sofia+Sans+Condensed:wght@400;500&display=swap");
+
+/* An ordinary font shrunk to League Gothic's width, for when that hasn't loaded and there's no narrow font either. */
+@font-face {
+    font-family: "Narrow stand-in";
+    src: local("Arial"), local("Helvetica"), local("Roboto"), local("Liberation Sans"), local("Noto Sans"), local("Noto Sans Regular"), local("DejaVu Sans");
+    size-adjust: 52%;
+}
+
+/* The look of the home page, for every page that is drawn like a poster. */
+.poster,
+.poster-colors {
+    --ink: #0c0b0a;
+    --cream: #f0e7d6;
+    --dim: #9a9184;
+    --red: #ff5236;
+    --rule: #3a3631;
+    --body-font: "Sofia Sans Condensed", system-ui, sans-serif;
+
+    /* The same colours for the shared components. */
+    --background: var(--ink);
+    --foreground: var(--cream);
+    --primary: var(--cream);
+    --primary-foreground: var(--ink);
+    --muted: #221f1c;
+    --muted-foreground: var(--dim);
+    --border: var(--rule);
+    --input: var(--rule);
+    --ring: var(--cream);
+    --radius: 0rem;
+    color-scheme: dark;
+}
+
+.poster {
+    background: var(--ink);
+    color: var(--cream);
+    /* The narrow stand-ins keep the big words on the screen until League Gothic has loaded. */
+    font-family: "League Gothic", "Avenir Next Condensed", Impact, sans-serif-condensed, "Arial Narrow", "Narrow stand-in", sans-serif;
+    text-transform: uppercase;
+
+    a:focus-visible,
+    button:focus-visible {
+        outline: 2px solid currentColor;
+        outline-offset: 4px;
+    }
+
+    /* Clear of the glasses, on the pages where they stay at the top. */
+    main a:focus-visible {
+        scroll-margin-block: calc(var(--face, 0px) + 2rem) 2rem;
+    }
+}
+
+/* What shows when you scroll past either end of the page. */
+html:has(.poster) {
+    background: #0c0b0a;
+    color-scheme: dark;
+
+    body {
+        background: none;
+    }
+}
+
+/* The way back, in the top left corner. */
+.poster-back {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.375rem;
+    min-block-size: 44px;
+    padding-inline-end: 0.75rem;
+    font-size: 1.75rem;
+    line-height: 1;
+
+    svg {
+        inline-size: 1.25rem;
+        block-size: 1.25rem;
+        stroke-width: 3;
+    }
+
+    &:hover {
+        color: var(--red);
+    }
+}
+
+/* One line of a list: something big to click with a small note next to it. */
+.poster-row {
+    display: block;
+    padding-block: 1rem;
+    border-block-start: 2px solid var(--rule);
+
+    &[data-reading] strong,
+    &:hover strong {
+        color: var(--red);
+    }
+
+    strong {
+        display: block;
+        font-size: clamp(2.5rem, 6vw, 7rem);
+        font-weight: 400;
+        line-height: 1;
+        overflow-wrap: anywhere;
+        text-wrap: balance;
+    }
+
+    span {
+        display: block;
+        margin-block-start: 0.375rem;
+        font: 400 1.25rem/1.35 var(--body-font);
+        text-transform: none;
+    }
+}
+
+@media (width >= 60rem) {
+    .poster-row {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 22rem);
+        align-items: end;
+        gap: 3rem;
+
+        span {
+            margin-block-end: 0.5rem;
+        }
+    }
+}
+
+/* The one thing to press on a page. */
+.poster-button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-block-size: 3.5rem;
+    padding: 0.5rem 1.5rem;
+    background: var(--red);
+    color: var(--ink);
+    font-size: 2.25rem;
+    line-height: 1;
+    text-transform: uppercase;
+    white-space: nowrap;
+    cursor: pointer;
+
+    &:hover {
+        background: var(--cream);
+    }
+
+    .poster &:focus-visible {
+        outline: 3px solid var(--cream);
+        outline-offset: 3px;
+    }
+
+    &[aria-disabled="true"] {
+        background: var(--dim);
+        cursor: progress;
+    }
+}

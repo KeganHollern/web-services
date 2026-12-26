@@ -1,6 +1,3 @@
-import { render } from "./renderer";
-import type { GameState } from "./types";
-
 const MAX_DT = 1 / 30;
 
 export interface LoopHandle {
@@ -8,11 +5,7 @@ export interface LoopHandle {
     stop: () => void;
 }
 
-export function createLoop(
-    ctx: CanvasRenderingContext2D,
-    state: GameState,
-    update: (dt: number) => void,
-): LoopHandle {
+export function createLoop(update: (dt: number) => void, draw: () => void): LoopHandle {
     let rafId = 0;
     let lastTimeMs = 0;
     let running = false;
@@ -24,7 +17,7 @@ export function createLoop(
         lastTimeMs = nowMs;
 
         update(dt);
-        render(ctx, state);
+        draw();
 
         rafId = requestAnimationFrame(tick);
     };

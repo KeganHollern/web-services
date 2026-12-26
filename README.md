@@ -20,7 +20,6 @@ Feel free to open a PR and make changes, but if you do anything complex I won't 
 | blog | Done | Personal blog (MDX) |
 | secret | Done | Zero-trust secret sharing (client-side encryption) |
 | edit | Done | Collaborative markdown editor |
-| swap | Done | Fee-less Uniswap frontend alternative + Aave lending |
 | share | Done | Zero-trust P2P screen sharing via WebRTC (server relays opaque ciphertext only) |
 | ping | WIP | Ping game |
 

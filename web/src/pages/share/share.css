@@ -1,0 +1,401 @@
+.share {
+    --face: min(40svh, 56vw);
+    display: flex;
+    flex-direction: column;
+    min-block-size: 100svh;
+    inline-size: 100%;
+
+    main {
+        display: grid;
+        flex: 1;
+        align-content: start;
+        gap: 1.75rem 3rem;
+        padding: 0 1rem 2rem;
+    }
+
+    h1 {
+        font-size: clamp(7rem, 3rem + 13vw, 15rem);
+        font-weight: 400;
+        line-height: 0.82;
+        text-box: trim-both cap alphabetic;
+    }
+}
+
+.share-face {
+    position: relative;
+    block-size: var(--face);
+    /* Below Home, which would lie on a lens otherwise. */
+    margin-block-start: 1.5rem;
+}
+
+.share-home {
+    position: absolute;
+    z-index: 1;
+    inset-block-start: -1rem;
+    inset-inline-start: 1rem;
+}
+
+/* The portrait and what's in its glasses fade as one picture. */
+.share-portrait {
+    position: absolute;
+    inset: 0;
+    background: var(--ink);
+    mask-image: linear-gradient(transparent 4%, #000 26%, #000 70%, transparent 96%);
+
+    .face {
+        mask-image: none;
+    }
+
+    canvas {
+        position: absolute;
+        inset: 0;
+        inline-size: 100%;
+        block-size: 100%;
+    }
+}
+
+.share-side p,
+.share-note {
+    max-inline-size: 28rem;
+    font: 400 1.375rem/1.35 var(--body-font);
+    text-transform: none;
+    text-wrap: pretty;
+}
+
+.share-side [role="status"] {
+    margin-block-start: 1.25rem;
+}
+
+.share-note {
+    color: var(--dim);
+}
+
+/* Where the screen will be, and until then what there is to do. */
+.share-stage {
+    display: grid;
+    place-items: center;
+    min-inline-size: 0;
+    min-block-size: 11rem;
+    padding: 1.5rem;
+    border: 1px solid var(--rule);
+    container-type: inline-size;
+}
+
+.share-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.75rem 1.75rem;
+}
+
+.share-side .share-actions {
+    margin-block-start: 1rem;
+}
+
+.share-quiet {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    min-block-size: 44px;
+    font-size: 1.75rem;
+    line-height: 1;
+    text-transform: uppercase;
+    white-space: nowrap;
+    cursor: pointer;
+
+    &:hover {
+        color: var(--red);
+    }
+}
+
+.share-unread {
+    margin-inline-start: 0.5rem;
+    padding: 0.1em 0.35em;
+    background: var(--red);
+    color: var(--ink);
+    font-size: 1.25rem;
+}
+
+.share-relay {
+    margin-block-start: 1.25rem;
+    padding-block-start: 1.25rem;
+    border-block-start: 1px solid var(--rule);
+}
+
+/* The link, and the same thing to point a phone at. */
+.share-link {
+    display: grid;
+    gap: 1.5rem 2rem;
+    align-items: center;
+    inline-size: 100%;
+
+    p {
+        margin-block-end: 1.25rem;
+        font: 400 1.125rem/1.6 "Google Sans Code", ui-monospace, monospace;
+        text-transform: none;
+        word-break: break-all;
+        user-select: all;
+
+        &::selection {
+            background: var(--red);
+            color: var(--ink);
+        }
+    }
+
+    /* What you need first, when they don't fit next to each other. */
+    .share-qr {
+        order: 1;
+    }
+
+    @container (width >= 34rem) {
+        grid-template-columns: auto minmax(0, 1fr);
+
+        .share-qr {
+            order: 0;
+        }
+    }
+}
+
+.share-qr {
+    inline-size: 11rem;
+    background: var(--cream);
+
+    svg {
+        display: block;
+        inline-size: 100%;
+        block-size: auto;
+    }
+}
+
+.share-check {
+    display: grid;
+    justify-items: center;
+    gap: 1.75rem;
+
+    .share-actions {
+        justify-content: center;
+    }
+}
+
+.share-code {
+    font-size: min(38cqi, 15rem);
+    line-height: 0.82;
+    white-space: nowrap;
+    text-box: trim-both cap alphabetic;
+}
+
+.share-screen {
+    position: relative;
+    display: grid;
+    inline-size: 100%;
+    block-size: 100%;
+    min-block-size: 0;
+    background: var(--ink);
+
+    video {
+        inline-size: 100%;
+        block-size: 100%;
+        min-block-size: 0;
+        object-fit: contain;
+    }
+}
+
+.share-fullscreen {
+    position: absolute;
+    inset: 0 0 auto auto;
+    display: grid;
+    place-items: center;
+    inline-size: 44px;
+    block-size: 44px;
+    background: rgb(12 11 10 / 0.75);
+    cursor: pointer;
+
+    &:hover {
+        color: var(--red);
+    }
+
+    .poster &:focus-visible {
+        outline-offset: -4px;
+    }
+
+    svg {
+        inline-size: 20px;
+        block-size: 20px;
+    }
+}
+
+.share-chat {
+    display: grid;
+    grid-template-rows: minmax(0, 1fr) auto;
+    min-block-size: 0;
+    border: 1px solid var(--rule);
+    font: 400 1.1875rem/1.35 var(--body-font);
+    text-transform: none;
+
+    ol {
+        display: flex;
+        flex-direction: column;
+        gap: 0.625rem;
+        min-block-size: 9rem;
+        max-block-size: 20rem;
+        overflow-y: auto;
+        overscroll-behavior: contain;
+        padding: 1rem;
+    }
+
+    li {
+        max-inline-size: 85%;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+    }
+
+    li.share-note {
+        max-inline-size: none;
+        font-size: 1.1875rem;
+    }
+
+    [data-you] {
+        align-self: end;
+        color: var(--dim);
+        text-align: end;
+    }
+
+    form {
+        display: flex;
+        gap: 1rem;
+        padding-inline: 1rem;
+        border-block-start: 1px solid var(--rule);
+    }
+
+    input {
+        flex: 1;
+        min-inline-size: 0;
+        min-block-size: 3.25rem;
+        background: none;
+        caret-color: var(--red);
+        outline: none;
+
+        &::placeholder {
+            color: var(--dim);
+            opacity: 1;
+        }
+    }
+
+    form:has(input:focus-visible) {
+        outline: 1px solid var(--dim);
+    }
+
+    .share-quiet {
+        font-family: "League Gothic", "Arial Narrow", "Narrow stand-in", sans-serif;
+    }
+}
+
+/* The screen gets the room: smaller glasses, and the words after it. */
+.share[data-live] {
+    --face: 20svh;
+
+    .share-stage {
+        min-block-size: 0;
+        padding: 0;
+        order: -1;
+    }
+
+    h1 {
+        font-size: 4rem;
+    }
+}
+
+@media (width >= 60rem) {
+    .share main {
+        grid-template-columns: 27rem minmax(0, 1fr);
+        padding-inline: 2rem;
+    }
+
+    .share h1 {
+        font-size: 12rem;
+    }
+
+    .share-face {
+        margin-block-start: 0;
+    }
+
+    .share-home {
+        inset: 0.75rem auto auto 2rem;
+    }
+
+    .share-stage {
+        min-block-size: calc(60svh - 2rem);
+    }
+
+    .share-chat {
+        grid-column: 2;
+    }
+
+    /* The glasses and the words in a strip on top, and the screen in everything under it. */
+    .share[data-live] {
+        --face: 22svh;
+        display: grid;
+        grid-template: auto minmax(0, 1fr) / auto minmax(0, 1fr) auto;
+        block-size: 100dvh;
+
+        main {
+            display: contents;
+        }
+
+        .share-face {
+            /* The glasses, with some of the portrait around them and room for Home next to them. */
+            inline-size: calc(var(--face) * 476 / 172 + 9rem);
+        }
+
+        .share-home {
+            inset-inline-start: 1rem;
+        }
+
+        .share-side {
+            grid-column: 2 / -1;
+            display: flex;
+            align-items: end;
+            gap: 1.75rem;
+            padding: 0 2rem 1.25rem 1.75rem;
+
+            p {
+                font-size: 1.1875rem;
+                margin-block-start: 0;
+            }
+        }
+
+        h1 {
+            font-size: calc(var(--face) * 0.62);
+        }
+
+        .share-stage {
+            grid-area: 2 / 1 / 3 / 3;
+            order: 0;
+            border-width: 1px 0 0;
+        }
+
+        .share-stage:not(:has(+ .share-chat)) {
+            grid-column-end: -1;
+        }
+
+        .share-chat {
+            grid-area: 2 / 3;
+            inline-size: 22rem;
+            border-width: 1px 0 0 1px;
+
+            ol {
+                max-block-size: none;
+            }
+        }
+    }
+}
+
+@media (width >= 90rem) {
+    .share:not([data-live]) main {
+        grid-template-columns: 34rem minmax(0, 1fr);
+    }
+
+    .share:not([data-live]) h1 {
+        font-size: 15rem;
+    }
+}

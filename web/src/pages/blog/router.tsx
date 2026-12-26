@@ -1,58 +1,46 @@
+import { lazy } from "react";
+import { Route, Routes } from "react-router";
 
 import { PageNotFound } from "@/pages/404/page";
-import { Route, Routes } from "react-router";
+
 import { BrowsePage } from "./browse";
 import { Post } from "./post";
-import { Modules, type PostModule } from "./posts";
-
-import { lazy } from "react";
+import { Modules } from "./posts";
 import TestPage from "./typeography.mdx";
 
-export function BlogRouter() {
-    const routes = Modules.map(({ metadata, importFn }: PostModule) => {
+const posts = Modules.map(({ metadata, importFn }) => ({ ...metadata, Content: lazy(importFn) }));
 
-        const LazyPost = lazy(() =>
-            importFn().then((module) => ({
-                default: () => (<module.default />),
-            }))
-        );
-
-        // :year?/:month?/:day?/ exists to help with legacy wordpress
-        // urls that an unknown number of sites and search engines will have
-        // indexed.
-        return (
-            <Route path={`:year?/:month?/:day?/${metadata.slug}`}>
-                <Route index element={
-                    <Post title={metadata.title} description={metadata.description} image={metadata.image} date={metadata.date} tags={metadata.tags}>
-                        <LazyPost />
-                    </Post>
-                } />
-            </Route>
-        )
-    })
-
+export default function BlogRouter() {
     return (
         <Routes>
-            {/* home page */}
             <Route path="/" element={<BrowsePage />} />
 
-            {
-                // if development then inject /test/ typography page
-                process.env.NODE_ENV === "development" ? (
-                    <Route path="/test">
-                        <Route index element={
-                            <Post title="test">
-                                <TestPage />
-                            </Post>
-                        } />
-                    </Route>
-                ) : (<></>)
-            }
+            {/* Shows everything a post can contain, only while developing. */}
+            {import.meta.env.DEV && (
+                <Route
+                    path="/test"
+                    element={
+                        <Post title="test">
+                            <TestPage />
+                        </Post>
+                    }
+                />
+            )}
 
-            {routes}
+            {/* The optional date is for old WordPress addresses that other sites and search engines still link to. */}
+            {posts.map(({ slug, title, description, image, date, tags, Content }) => (
+                <Route
+                    key={slug}
+                    path={`:year?/:month?/:day?/${slug}`}
+                    element={
+                        <Post title={title} description={description} image={image} date={date} tags={tags}>
+                            <Content />
+                        </Post>
+                    }
+                />
+            ))}
 
-            {/* for any blog post route not defined */}
-            <Route path="*" element={<PageNotFound domain="lystic.dev/blog" />} />
-        </Routes >
-    )
+            <Route path="*" element={<PageNotFound section="/blog" />} />
+        </Routes>
+    );
 }

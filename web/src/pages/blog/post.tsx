@@ -1,105 +1,63 @@
-import { Header } from "@/components/page-header";
-import { PageMeta } from "@/components/page-meta";
-import { Badge } from "@/components/ui/badge";
-import { webpVariants } from "@/lib/utils";
 import { MDXProvider } from "@mdx-js/react";
-import { ArrowLeft, Loader } from "lucide-react";
-import { Suspense } from "react";
+import { Suspense, type ReactNode } from "react";
 import { Link } from "react-router";
-import { mdxComponents } from './components';
 
+import { BackLink } from "@/components/back-link";
+import { PageMeta } from "@/components/page-meta";
+import { formatDay } from "@/lib/dates";
+import { webpVariants } from "@/lib/utils";
+import "@/styles/poster.css";
+
+import { mdxComponents } from "./components";
+import { Title } from "./title";
+import "./post.css";
 
 type BlogPostProps = {
-    children?: React.ReactNode
-    title: string
-    description?: string
-    image?: string
-    date?: string
-    tags?: string[]
-}
+    children?: ReactNode;
+    title: string;
+    description?: string;
+    image?: string;
+    date?: string;
+    tags?: string[];
+};
 
-const dateFormatter = new Intl.DateTimeFormat("en-US", {
-    year: "numeric",
-    month: "long",
-    day: "numeric",
-});
-
-function formatPublishDate(date: string): string | null {
-    const [y, m, d] = date.split("-").map(Number);
-    if (!y || !m || !d) return null;
-    return dateFormatter.format(new Date(Date.UTC(y, m - 1, d)));
-}
-
-export function Post({ children, title, description, image, date, tags }: BlogPostProps) {
-    const breadcrumbs = [
-        { label: "lystic.dev/blog", href: "/" },
-        { label: title }
-    ];
-    const formattedDate = date ? formatPublishDate(date) : null;
-
+export function Post({ children, title, description, image, date, tags = [] }: BlogPostProps) {
     return (
-        <>
-            <PageMeta
-                title={title}
-                description={description}
-                image={image}
-                type="article"
-            />
-            <Header breadcrumbItems={breadcrumbs} />
-            <main className="flex flex-1 flex-col overflow-hidden">
-                <div className="container mx-auto py-6 space-y-6">
-                    <Suspense fallback={<div className="flex-1 flex justify-center items-center w-full"><Loader /></div>}>
-                        {image && (() => {
-                            const variants = webpVariants(image);
-                            return (
-                                <div className="mx-auto max-w-3xl px-6">
-                                    <picture>
-                                        {variants && (
-                                            <source
-                                                srcSet={variants.srcSet}
-                                                sizes="(max-width: 768px) 100vw, 768px"
-                                                type="image/webp"
-                                            />
-                                        )}
-                                        <img
-                                            src={image}
-                                            alt=""
-                                            width={1280}
-                                            height={720}
-                                            className="w-full aspect-[16/9] object-cover rounded-lg"
-                                            loading="eager"
-                                            decoding="async"
-                                        />
-                                    </picture>
-                                </div>
-                            );
-                        })()}
-                        <MDXProvider components={mdxComponents}>
-                            <div className="mx-auto max-w-3xl">
-                                <div className="p-6">
-                                    {(formattedDate || (tags && tags.length > 0)) && (
-                                        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 mb-4 text-sm text-muted-foreground">
-                                            {formattedDate && <span>{formattedDate}</span>}
-                                            {tags && tags.length > 0 && (
-                                                <div className="flex flex-wrap items-center justify-end gap-2">
-                                                    {tags.map((tag) => (
-                                                        <Badge key={tag} variant="secondary">{tag}</Badge>
-                                                    ))}
-                                                </div>
-                                            )}
-                                        </div>
-                                    )}
-                                    {children}
-                                </div>
-                            </div>
-                        </MDXProvider>
-                        <div className="mx-auto max-w-4xl">
-                            {/* TODO: _next_ button for navigating to next post ? */}
-                            <Link to={'..'} className="pt-6 flex items-center gap-2"><ArrowLeft /> BACK</Link>
-                        </div>
-                    </Suspense>
-                </div>
+        <div className="poster post">
+            <PageMeta title={title} description={description} image={image} type="article" />
+            <BackLink to="/blog" className="post-back">
+                Blog
+            </BackLink>
+            <main>
+                <article>
+                    {image && (
+                        <picture>
+                            <source srcSet={webpVariants(image)?.srcSet} sizes="100vw" type="image/webp" />
+                            <img src={image} alt="" width={1280} height={720} className="post-cover" fetchPriority="high" />
+                        </picture>
+                    )}
+                    <h1>
+                        <Title>{title}</Title>
+                    </h1>
+                    <div className="post-meta">
+                        {date && <time dateTime={date}>{formatDay(date)}</time>}
+                        {tags.map((tag) => (
+                            <Link key={tag} to={`/blog?tag=${encodeURIComponent(tag)}`}>
+                                {tag}
+                            </Link>
+                        ))}
+                    </div>
+                    <div className="post-body">
+                        <Suspense>
+                            <MDXProvider components={mdxComponents}>{children}</MDXProvider>
+                        </Suspense>
+                    </div>
+                </article>
             </main>
-        </>
+            <footer className="post-foot">
+                <Link to="/blog">All posts</Link>
+                <Link to="/">Kegan Hollern</Link>
+            </footer>
+        </div>
     );
 }

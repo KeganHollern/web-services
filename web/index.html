@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" class="dark">
 
 <head>
   <meta charset="UTF-8" />
@@ -7,7 +7,7 @@
   <link rel="apple-touch-icon" href="/favicon.svg" />
   <link rel="mask-icon" href="/favicon.svg" color="#000000" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="theme-color" content="#000000" />
+  <meta name="theme-color" content="#0c0b0a" />
 
   <title>lystic.dev</title>
   <meta name="description"
@@ -28,66 +28,12 @@
 
   <link rel="alternate" type="application/rss+xml" title="Lystic Blog" href="/rss.xml" />
 
+  <!-- Before the styles are there, so it doesn't flash white. -->
   <style>
-    :root {
-      --background-color: hsl(48 100% 97%);
-    }
-
-    .dark {
-      --background-color: hsl(0 3% 6%);
-    }
-
     html {
-      background-color: var(--background-color);
+      background-color: #0c0b0a;
     }
   </style>
-
-  <script>
-    function getRootDomain() {
-      const hostname = window.location.hostname;
-      const parts = hostname.split('.');
-      if (parts.length > 2) {
-        return parts.slice(-2).join('.');
-      }
-      return hostname;
-    }
-
-    function getCookie(key) {
-      const cookies = document.cookie.split('; ');
-      for (const cookie of cookies) {
-        const [cookieKey, cookieValue] = cookie.split('=');
-        if (cookieKey === key) {
-          return decodeURIComponent(cookieValue);
-        }
-      }
-      return null;
-    }
-
-    function getItem(key) {
-      let value = getCookie(key);
-      if (value !== null) {
-        return JSON.parse(value);
-      }
-
-      value = localStorage.getItem(key);
-      return JSON.parse(value);
-    }
-
-    // Read theme from shared storage
-    const storedTheme = getItem('theme');
-
-    // Determine theme: stored value or system preference, default to 'light'
-    const theme = storedTheme || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
-
-    console.log(theme);
-    if (theme !== 'system') {
-      document.documentElement.classList.add(theme);
-    } else {
-      document.documentElement.classList.add(
-        window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
-      );
-    }
-  </script>
 </head>
 
 <body>

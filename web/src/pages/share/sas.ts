@@ -11,5 +11,5 @@ export async function computeSAS(fpA: string, fpB: string): Promise<string> {
     const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
     const n = (digest[0] << 16) | (digest[1] << 8) | digest[2];
     const code = (n % 1_000_000).toString().padStart(6, "0");
-    return `${code.slice(0, 3)}-${code.slice(3)}`;
+    return `${code.slice(0, 3)} ${code.slice(3)}`;
 }

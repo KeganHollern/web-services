@@ -1,16 +1,20 @@
 import axios, { AxiosError } from 'axios';
 
+/** There is no such secret, usually because it was already opened. */
+export class SecretGone extends Error {}
+
 /**
  * Fetches the encrypted secret from the API.
  * @param id The secret ID.
  * @returns The encrypted data as a string.
- * @throws Error on fetch failure.
+ * @throws SecretGone when it no longer exists, and Error on any other failure.
  */
 export async function fetchSecret(id: string): Promise<string> {
     try {
-        const response = await axios.get<string>(`/api/secret/${id}`);
+        const response = await axios.get<string>(`/api/secret/${encodeURIComponent(id)}`);
         return response.data;
     } catch (error: unknown) {
+        if (error instanceof AxiosError && error.response?.status === 404) throw new SecretGone();
         if (error instanceof AxiosError) {
             throw new Error(`API fetch failed: ${error.response?.data?.error || error.message || "unknown"}`);
         } else if (error instanceof Error) {

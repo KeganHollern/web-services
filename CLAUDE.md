@@ -31,8 +31,8 @@ There is no root-level package manager — all commands run inside `server/` or 
 
 ## Architecture essentials
 
-### Subdomain-based SPA routing
-One SPA, many services. [main.tsx](web/src/main.tsx) mounts a single `<DomainRouter />` ([web/src/pages/domain-router.tsx](web/src/pages/domain-router.tsx)) which reads a subdomain from `SubdomainProvider` and dispatches to a per-service router: `HomeRouter`, `BlogRouter`, `SecretRouter`, `EditRouter`, `SwapRouter`, `ShareRouter`. Adding a new service = adding a folder under `web/src/pages/<name>/`, exporting a `<NameRouter>`, and wiring it into the `switch` in `GetPageRouter`.
+### SPA routing
+One SPA, one route table: [web/src/pages/routes.tsx](web/src/pages/routes.tsx). Every page fills the screen and is styled with [web/src/styles/poster.css](web/src/styles/poster.css). There is no light theme. Adding a new service = adding a folder under `web/src/pages/<name>/`, exporting a `<NameRouter>`, and adding a `/<name>/*` route there (unknown addresses under it get `<PageNotFound section="/<name>" />`). Links are normal absolute paths (`/blog/some-post`). Old service subdomains like `blog.lystic.dev` are redirected to their path by the server ([server/redirect](server/redirect/redirect.go)); the frontend knows nothing about them.
 
 ### Zero-trust server
 This is a core design invariant, not a nice-to-have. The server stores/relays ciphertext only and never holds key material:
@@ -49,8 +49,8 @@ Each API package (`secret`, `editor`) defines a store interface in `store.go` an
 ### Frontend conventions
 - Path alias: `@/` → `web/src/` (configured in [vite.config.ts](web/vite.config.ts) and `tsconfig.*.json`).
 - UI components: shadcn/ui generated into [web/src/components/ui/](web/src/components/ui/); app-level components live directly under [web/src/components/](web/src/components/). Tailwind v4 via `@tailwindcss/vite`.
-- Wallet stack for `/swap`: RainbowKit + wagmi + viem + Uniswap + Aave SDKs. `vite-plugin-node-polyfills` is loaded specifically because these SDKs need Node built-ins in the browser.
-- Blog posts are MDX files under [web/src/pages/blog/posts/YYYY/](web/src/pages/blog/posts/). They're discovered at build time via `import.meta.glob` in [web/src/pages/blog/posts/index.ts](web/src/pages/blog/posts/index.ts) — no manual registration. Frontmatter is parsed with `gray-matter`. A custom SQF grammar ([web/src/pages/blog/sqf-grammar.ts](web/src/pages/blog/sqf-grammar.ts)) is wired into Shiki for Arma 3 code samples. Use the `write-blog-post` skill when authoring/updating posts.
+- `vite-plugin-node-polyfills` is loaded because `gray-matter` parses post frontmatter in the browser and needs Node's `Buffer`.
+- Blog posts are MDX files under [web/src/pages/blog/posts/YYYY/](web/src/pages/blog/posts/). They're discovered at build time via `import.meta.glob` in [web/src/pages/blog/posts/index.ts](web/src/pages/blog/posts/index.ts) — no manual registration. Frontmatter is parsed with `gray-matter`. A custom SQF grammar ([web/src/pages/blog/sqf-grammar.ts](web/src/pages/blog/sqf-grammar.ts)) is wired into Shiki for Arma 3 code samples in [highlight.ts](web/src/pages/blog/highlight.ts), and `/blog/test` shows everything a post can contain while developing. Use the `write-blog-post` skill when authoring/updating posts.
 
 ## Automation
 

@@ -1,15 +1,16 @@
-
 import { Route, Routes } from "react-router";
-import { SecretEditorPage } from "./editor";
-import { SecretViewerPage } from "./viewer";
+
 import { PageNotFound } from "@/pages/404/page";
 
-export function SecretRouter() {
+import { SecretEditorPage } from "./editor";
+import { SecretViewerPage } from "./viewer";
+
+export default function SecretRouter() {
     return (
         <Routes>
             <Route path="/" element={<SecretEditorPage />} />
             <Route path="/s/:id" element={<SecretViewerPage />} />
-            <Route path="*" element={<PageNotFound domain="lystic.dev/secret" />} />
+            <Route path="*" element={<PageNotFound section="/secret" />} />
         </Routes>
-    )
+    );
 }
