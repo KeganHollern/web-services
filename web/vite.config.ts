@@ -262,16 +262,20 @@ function generateBlogMetaPages(): Plugin {
   };
 }
 
+const compileMdx = mdx({
+  providerImportSource: '@mdx-js/react',
+  remarkPlugins: [remarkGfm, remarkFrontmatter, remarkMdxFrontmatter],
+});
+
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [
     {
-      enforce: 'pre', ...mdx({
-        providerImportSource: '@mdx-js/react',
-        remarkPlugins: [remarkGfm, remarkFrontmatter, remarkMdxFrontmatter],
-        // rehypePlugins: [rehypeHighlight]
-      })
-    }, // compile mdx first
+      ...compileMdx,
+      enforce: 'pre', // compile mdx first
+      // The list of posts reads them as text with ?raw, and those have to stay text.
+      transform: (code, id) => id.endsWith('?raw') ? undefined : compileMdx.transform(code, id),
+    },
     react({ include: /\.(jsx|js|mdx|md|tsx|ts)$/ }),
     tailwindcss(),
     nodePolyfills(),
