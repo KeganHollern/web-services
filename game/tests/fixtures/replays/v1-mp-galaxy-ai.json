@@ -1,0 +1,421 @@
+{
+  "schemaVersion": 1,
+  "name": "v1-mp-galaxy-ai",
+  "sessionSeed": 388821,
+  "inputDelay": 2,
+  "frames": 240,
+  "initialState": {
+    "tick": 0,
+    "rngSeed": 6386669,
+    "era": "armistice",
+    "factions": [
+      {
+        "id": "charter",
+        "name": "Charter",
+        "color": "#4fa3ff",
+        "credits": 500,
+        "bankruptcy": {
+          "status": "solvent",
+          "counter": 0
+        }
+      },
+      {
+        "id": "marshalate",
+        "name": "Marshalate",
+        "color": "#e0a030",
+        "credits": 500,
+        "bankruptcy": {
+          "status": "solvent",
+          "counter": 0
+        }
+      }
+    ],
+    "planets": [
+      {
+        "id": "planet-00",
+        "systemId": "system-00",
+        "ownerId": "charter",
+        "production": {
+          "queue": []
+        },
+        "garrison": [],
+        "captureProgress": {
+          "factionId": null,
+          "progress": 0
+        },
+        "position": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      {
+        "id": "planet-01",
+        "systemId": "system-01",
+        "ownerId": "charter",
+        "production": {
+          "queue": []
+        },
+        "garrison": [],
+        "captureProgress": {
+          "factionId": null,
+          "progress": 0
+        },
+        "position": {
+          "x": 100,
+          "y": 0
+        }
+      },
+      {
+        "id": "planet-02",
+        "systemId": "system-02",
+        "ownerId": null,
+        "production": {
+          "queue": []
+        },
+        "garrison": [],
+        "captureProgress": {
+          "factionId": null,
+          "progress": 0
+        },
+        "position": {
+          "x": 200,
+          "y": 0
+        }
+      },
+      {
+        "id": "planet-03",
+        "systemId": "system-03",
+        "ownerId": null,
+        "production": {
+          "queue": []
+        },
+        "garrison": [],
+        "captureProgress": {
+          "factionId": null,
+          "progress": 0
+        },
+        "position": {
+          "x": 300,
+          "y": 0
+        }
+      },
+      {
+        "id": "planet-04",
+        "systemId": "system-04",
+        "ownerId": "marshalate",
+        "production": {
+          "queue": []
+        },
+        "garrison": [],
+        "captureProgress": {
+          "factionId": null,
+          "progress": 0
+        },
+        "position": {
+          "x": 400,
+          "y": 0
+        }
+      },
+      {
+        "id": "planet-05",
+        "systemId": "system-05",
+        "ownerId": "marshalate",
+        "production": {
+          "queue": []
+        },
+        "garrison": [],
+        "captureProgress": {
+          "factionId": null,
+          "progress": 0
+        },
+        "position": {
+          "x": 500,
+          "y": 0
+        }
+      }
+    ],
+    "fleets": [
+      {
+        "id": "fleet-charter-forward",
+        "ownerFactionId": "charter",
+        "location": {
+          "kind": "docked",
+          "systemId": "system-01"
+        },
+        "ships": [
+          {
+            "id": "ship-charter-frigate-1",
+            "shipClass": "frigate",
+            "hp": {
+              "current": 80,
+              "max": 80
+            },
+            "xp": 0
+          }
+        ]
+      },
+      {
+        "id": "fleet-charter-home",
+        "ownerFactionId": "charter",
+        "location": {
+          "kind": "docked",
+          "systemId": "system-00"
+        },
+        "ships": [
+          {
+            "id": "ship-charter-cruiser-0",
+            "shipClass": "cruiser",
+            "hp": {
+              "current": 240,
+              "max": 240
+            },
+            "xp": 0
+          },
+          {
+            "id": "ship-charter-frigate-0",
+            "shipClass": "frigate",
+            "hp": {
+              "current": 80,
+              "max": 80
+            },
+            "xp": 0
+          }
+        ]
+      },
+      {
+        "id": "fleet-marshalate-forward",
+        "ownerFactionId": "marshalate",
+        "location": {
+          "kind": "docked",
+          "systemId": "system-04"
+        },
+        "ships": [
+          {
+            "id": "ship-marshalate-frigate-1",
+            "shipClass": "frigate",
+            "hp": {
+              "current": 80,
+              "max": 80
+            },
+            "xp": 0
+          }
+        ]
+      },
+      {
+        "id": "fleet-marshalate-home",
+        "ownerFactionId": "marshalate",
+        "location": {
+          "kind": "docked",
+          "systemId": "system-05"
+        },
+        "ships": [
+          {
+            "id": "ship-marshalate-cruiser-0",
+            "shipClass": "cruiser",
+            "hp": {
+              "current": 240,
+              "max": 240
+            },
+            "xp": 0
+          },
+          {
+            "id": "ship-marshalate-frigate-0",
+            "shipClass": "frigate",
+            "hp": {
+              "current": 80,
+              "max": 80
+            },
+            "xp": 0
+          }
+        ]
+      }
+    ],
+    "hyperlanes": [
+      {
+        "id": "lane-00-01",
+        "endpointASystemId": "system-00",
+        "endpointBSystemId": "system-01"
+      },
+      {
+        "id": "lane-01-02",
+        "endpointASystemId": "system-01",
+        "endpointBSystemId": "system-02"
+      },
+      {
+        "id": "lane-01-04",
+        "endpointASystemId": "system-01",
+        "endpointBSystemId": "system-04"
+      },
+      {
+        "id": "lane-02-03",
+        "endpointASystemId": "system-02",
+        "endpointBSystemId": "system-03"
+      },
+      {
+        "id": "lane-03-04",
+        "endpointASystemId": "system-03",
+        "endpointBSystemId": "system-04"
+      },
+      {
+        "id": "lane-04-05",
+        "endpointASystemId": "system-04",
+        "endpointBSystemId": "system-05"
+      }
+    ],
+    "encounters": [],
+    "techState": {
+      "charter": {},
+      "marshalate": {}
+    },
+    "victoryRule": "eliminate"
+  },
+  "ai": {
+    "peerId": "ai",
+    "factionId": "marshalate",
+    "cadenceK": 30,
+    "aggressionBiasN10": 10,
+    "perfectInfo": true,
+    "weights": {
+      "routeDefense": 200,
+      "routeExpansion": 80,
+      "routePressure": 50,
+      "routeConfidence": 30,
+      "routeHopPenalty": 5,
+      "routeSelfDockPenalty": -100,
+      "routeStickyTargetBonus": 100,
+      "routeBelowFloorPenalty": -120,
+      "buildBaseFrigate": 50,
+      "buildBaseCruiser": 30,
+      "buildBaseDestroyer": 10,
+      "buildThreatBonus": 100,
+      "buildTierUpBonus": 30,
+      "buildTierSkipPenalty": -50,
+      "buildHeadroomFloor": 200,
+      "buildHeadroomPenalty": -20,
+      "mergePerShip": 10,
+      "mergeBeatLocalBonus": 50,
+      "deployGarrisonThreshold": 2,
+      "mergeShipThreshold": 4,
+      "topNBudget": 3,
+      "buildQueueDepth": 2,
+      "routeTargetsPerFleet": 6
+    }
+  },
+  "localHuman": {
+    "peerId": "local-human",
+    "factionId": "charter"
+  },
+  "webrtc": {
+    "hostPeerId": "host-T10-5",
+    "guestPeerId": "guest-T10-5"
+  },
+  "charterCommands": [
+    {
+      "atFrame": 1,
+      "command": {
+        "type": "queue-build",
+        "payload": {
+          "planetId": "planet-00",
+          "shipTemplateId": "frigate",
+          "quantity": 2,
+          "newOrderIds": ["cha-b0", "cha-b1"]
+        }
+      }
+    },
+    {
+      "atFrame": 3,
+      "command": {
+        "type": "route-fleet",
+        "payload": {
+          "fleetIds": ["fleet-charter-forward"],
+          "destinationPlanetId": "planet-02"
+        }
+      }
+    },
+    {
+      "atFrame": 5,
+      "command": {
+        "type": "cancel-build",
+        "payload": {
+          "planetId": "planet-00",
+          "orderId": "cha-b1"
+        }
+      }
+    },
+    {
+      "atFrame": 7,
+      "command": {
+        "type": "split-fleet",
+        "payload": {
+          "fleetId": "fleet-charter-home",
+          "takeShipIds": ["ship-charter-cruiser-0"],
+          "newFleetId": "fleet-cha-split"
+        }
+      }
+    },
+    {
+      "atFrame": 10,
+      "command": {
+        "type": "transfer-ships",
+        "payload": {
+          "fromFleetId": "fleet-charter-home",
+          "toFleetId": "fleet-cha-split",
+          "shipIds": ["ship-charter-frigate-0"]
+        }
+      }
+    },
+    {
+      "atFrame": 13,
+      "command": {
+        "type": "time-control",
+        "payload": {
+          "mode": "2x"
+        }
+      }
+    },
+    {
+      "atFrame": 15,
+      "command": {
+        "type": "route-fleet",
+        "payload": {
+          "fleetIds": ["fleet-cha-split"],
+          "destinationPlanetId": "planet-02"
+        }
+      }
+    }
+  ],
+  "marshalateCommands": [
+    {
+      "atFrame": 2,
+      "command": {
+        "type": "queue-build",
+        "payload": {
+          "planetId": "planet-04",
+          "shipTemplateId": "frigate",
+          "quantity": 1,
+          "newOrderIds": ["mar-b0"]
+        }
+      }
+    },
+    {
+      "atFrame": 4,
+      "command": {
+        "type": "route-fleet",
+        "payload": {
+          "fleetIds": ["fleet-marshalate-forward"],
+          "destinationPlanetId": "planet-03"
+        }
+      }
+    },
+    {
+      "atFrame": 8,
+      "command": {
+        "type": "route-fleet",
+        "payload": {
+          "fleetIds": ["fleet-marshalate-home"],
+          "destinationPlanetId": "planet-04"
+        }
+      }
+    }
+  ]
+}

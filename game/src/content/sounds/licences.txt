@@ -1,0 +1,51 @@
+Where the raw material of these sounds comes from and what its makers allow. Pages read and copied
+on December 26, 2026. The full licence text is in this folder (cc-by-4.0-legalcode.txt).
+The sounds are made by scripts/sounds/make-sounds.mjs. Which piece of which recording goes where is
+in scripts/sounds/battle.mjs and scripts/sounds/interface.mjs.
+
+Without any recording: battle/near-miss-whoosh.ogg.
+
+===== All four recordings =====
+
+From "Work With Sounds", a project of six European museums that recorded machines and work that are
+disappearing. Text on each of the four pages below:
+
+"This file was provided to Wikimedia Commons by Work With Sounds [...] with Wikimedia Sverige. All
+recorded sounds have been made available under the license Creative Commons Attribution 4.0 Unported
+License."
+
+"This file is licensed under the Creative Commons Attribution 4.0 International license. You are
+free: to share [...] to remix [...] Under the following conditions: attribution - You must give
+appropriate credit, provide a link to the license, and indicate if changes were made. You may do so
+in any reasonable manner, but not in any way that suggests the licensor endorses you or your use.
+https://creativecommons.org/licenses/by/4.0"
+
+"The Wikimedia Foundation has received an e-mail confirming that the copyright holder has approved
+publication under the terms mentioned on this page." (ticket 2014082510012677)
+
+What we changed: cut single moments out, slowed most of them down, filtered them, and mixed them
+with sounds made in code.
+
+===== https://commons.wikimedia.org/wiki/File:WWS_MechanicalspringhammerATLAS4large.ogg =====
+
+Author: Work With Sounds / Technical Museum of Slovenia
+sha256 of the original: f7117e1575b5f44019004dd521eee1a729743bf2d06451eaf941b7ba48ad20df
+Used in: the three guns, the hit and both explosions (single blows).
+
+===== https://commons.wikimedia.org/wiki/File:WWS_Fireworks.ogg =====
+
+Author: Work With Sounds / Torsten Nilsson
+sha256 of the original: 6df27a1a32f9b5f343f465b217bc9bd587345888c89899d62d8f2824e4b4c75c
+Used in: the three guns and both explosions (single bangs).
+
+===== https://commons.wikimedia.org/wiki/File:WWS_Emptyingsteelscrapfromatruck.ogg =====
+
+Author: Work With Sounds / Technical Museum of Slovenia
+sha256 of the original: 65eac1717417416eba84e86271cb41f87ca741e6e07207bf869e3486dc976c29
+Used in: both explosions (falling steel).
+
+===== https://commons.wikimedia.org/wiki/File:WWS_Clocking-inmachine.ogg =====
+
+Author: Work With Sounds / La Fonderie
+sha256 of the original: 937d02b23094377a584aaacd232c94ab9f689439300351a60a82eb69a8c4440d
+Used in: all twelve sounds of the interface and the map (a click of about 0.03 seconds).

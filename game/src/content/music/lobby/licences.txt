@@ -1,0 +1,33 @@
+Where this music comes from and what its makers allow. Pages read and copied on December 26, 2026.
+The full licence texts are in ../exploration/ (cc0-1.0-legalcode.txt and cc-by-4.0-legalcode.txt).
+Cut and levelled with scripts/music/make-calm.mjs, which also has the exact cuts.
+
+===== https://archive.org/details/MusopenKickstarterRecordingsLossless =====
+
+Title: Musopen Kickstarter Recordings Lossless
+Creator: Aaron Dunn
+Uploader: Musopen's own account
+Published: 2012-08-08
+License: http://creativecommons.org/publicdomain/zero/1.0/  (CC0 1.0)
+Text on the page: "Public Domain classical music recorded from Musopen.org
+http://www.kickstarter.com/projects/Musopen/record-and-release-free-music-without-copyrights
+Project and website by: Aaron Dunn"
+
+Why the recordings are free: Aaron Dunn founded Musopen, which collected money in 2010 to have this
+music recorded and given away. He uploaded the recordings himself and marked them CC0.
+A volunteer's copy (https://archive.org/details/MusopenCollectionAsFlac) carries the Public Domain
+Mark instead. For the two Borodin pieces that copy was compared with this one: every sample is equal.
+
+----- mendelssohn-scottish.ogg -----
+
+The piece: Felix Mendelssohn died in 1847; the symphony was published in 1843.
+The file: Musopen DVD (lossless).zip, "Mendelssohn - Scottish Symphony/... I. Andante con moto.m4a"
+sha256 of the original: 625d2bd093fb55216c156417333a92b26fc29e19bf489bffb52262bf96d1b8d8
+Used: the slow introduction, up to the pause before the fast part. A short noise in the last quiet bar was filtered out.
+
+----- schubert-andantino.ogg -----
+
+The piece: Franz Schubert died in 1828; the sonata was published in 1839.
+The file: Musopen DVD (lossless).zip, "Schubert - The Piano Sonatas/Sonata in A Minor, D. 959 - II. Andantino.m4a" (the sonata is in A major; the file name is wrong)
+sha256 of the original: f9a8eb4495a330cba2d14d961549415cfa8ae0c9add972dd48c3b2ff95b6a204
+Used: the beginning, up to the last chord before the middle section.

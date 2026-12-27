@@ -1,0 +1,14 @@
+.DS_Store
+node_modules
+dist
+*.local
+.vite
+coverage
+*.tsbuildinfo
+# Output of `pnpm test:perf`, different after every run.
+#   - results.json:        battle perf
+#   - galaxy-results.json: galaxy perf
+tests/perf/results.json
+tests/perf/galaxy-results.json
+# Ship models built only for looking at
+tools/ships/out/

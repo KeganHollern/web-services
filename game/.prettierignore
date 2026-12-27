@@ -1,0 +1,12 @@
+dist
+node_modules
+.vite
+pnpm-lock.yaml
+*.glb
+*.ktx2
+assets
+
+# Markdown is human-authored (docs/, README.md). Prettier's
+# markdown defaults reflow tables and lists in ways that fight authorial
+# intent; skip it. .editorconfig still enforces line endings + final newline.
+*.md
