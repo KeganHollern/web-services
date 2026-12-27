@@ -10,3 +10,6 @@ assets
 # markdown defaults reflow tables and lists in ways that fight authorial
 # intent; skip it. .editorconfig still enforces line endings + final newline.
 *.md
+
+# Third-party code, kept exactly as it comes
+public/draco
