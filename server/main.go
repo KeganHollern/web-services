@@ -16,6 +16,7 @@ import (
 	"github.com/KeganHollern/web-services/server/api/secret"
 	"github.com/KeganHollern/web-services/server/api/share"
 	"github.com/KeganHollern/web-services/server/db"
+	"github.com/KeganHollern/web-services/server/game"
 	"github.com/KeganHollern/web-services/server/redirect"
 	"github.com/labstack/echo/v4"
 	"github.com/labstack/echo/v4/middleware"
@@ -89,9 +90,12 @@ func main() {
 	e.GET("/feed", serveRSS)
 	e.GET("/feed/", serveRSS)
 
+	// Serve the game, which is an app of its own
+	game.Register(e, "dist/armistice")
+
 	// Serve react SPA
 	e.Use(middleware.StaticWithConfig(middleware.StaticConfig{
-		Skipper:    nil,
+		Skipper:    game.Owns,
 		Root:       "dist",
 		Index:      "index.html",
 		HTML5:      true, // send not-found files to SPA (react) to handle routing
