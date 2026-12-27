@@ -17,7 +17,7 @@ The saved results are in `tests/fixtures/baseline/`. In all of them "a" is the s
 
 With Node 26.13.1, on December 26, 2026.
 
-On a slow computer, `pnpm test:coverage` can need `--testTimeout=60000`. `pnpm typecheck` only covers `src/`, not the scripts and tests.
+`pnpm test:coverage` is much slower than `pnpm test`, so each test may take up to 60 seconds there. `pnpm typecheck` only covers `src/`, not the scripts and tests.
 
 ## 2. Same result in every browser
 
