@@ -27,6 +27,12 @@ export const story = {
 
 export const projects = [
     {
+        name: "Armistice",
+        href: "/armistice/",
+        line: "A space strategy game that runs in your browser.",
+        art: "/art/armistice.webp",
+    },
+    {
         name: "Hypr",
         href: "https://hyprlane.ai",
         line: "An AI harness for Linux and Windows.",
