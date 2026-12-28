@@ -42,6 +42,7 @@ func TestKnownSubdomainsRedirect(t *testing.T) {
 		{"rustpad.lystic.dev", "/", "https://lystic.dev/edit/"},
 		{"share.lystic.dev", "/room", "https://lystic.dev/share/room"},
 		{"ping.lystic.dev", "/", "https://lystic.dev/ping/"},
+		{"hegemon.lystic.dev", "/", "https://lystic.dev/hegemon/"},
 	}
 
 	for _, tc := range cases {

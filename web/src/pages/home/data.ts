@@ -34,6 +34,12 @@ export const games = [
         art: "/art/armistice.webp",
     },
     {
+        name: "Hegemon",
+        href: "/hegemon",
+        line: "Pick any country in November 2024 and run it, wars included.",
+        art: "/art/hegemon.webp",
+    },
+    {
         name: "Ping",
         href: "/ping",
         line: "One button. Keep the ball off the floor.",
