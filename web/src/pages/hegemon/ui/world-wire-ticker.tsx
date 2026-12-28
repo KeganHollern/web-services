@@ -1,5 +1,3 @@
-import { useMemo } from "react";
-
 import type { GeoPoint, NewsWireItem } from "../engine/types";
 
 export interface WorldWireTickerProps {
@@ -32,19 +30,21 @@ function formatWireDate(dateStr: string): string {
   return `${mon} ${dayNum}`;
 }
 
-export function WorldWireTicker({ items, onLocate }: WorldWireTickerProps) {
-  const latest = useMemo(() => {
-    if (items.length === 0) return null;
-    let best = items[0];
-    for (let i = 1; i < items.length; i++) {
-      if (items[i].day >= best.day) {
-        best = items[i];
-      }
+function findLatestItem(items: readonly NewsWireItem[]): NewsWireItem | null {
+  if (items.length === 0) return null;
+  let best = items[0];
+  for (let i = 1; i < items.length; i++) {
+    if (items[i].day >= best.day) {
+      best = items[i];
     }
-    // When events.ts unshifts on the same day, items[0] is newest
-    if (items[0].day === best.day) return items[0];
-    return best;
-  }, [items]);
+  }
+  // When events.ts unshifts on the same day, items[0] is newest
+  if (items[0].day === best.day) return items[0];
+  return best;
+}
+
+export function WorldWireTicker({ items, onLocate }: WorldWireTickerProps) {
+  const latest = findLatestItem(items);
 
   const dateLabel = latest ? formatWireDate(latest.dateStr) : "Nov 6";
   const headline = latest

@@ -11,16 +11,12 @@ import {
   applyGameCommand,
   computeSidebarMacroPreview,
   createInitialGameState,
-  hasSavedGameInStorage,
   HOURS_PER_TICK,
-  loadGameFromSlot,
-  loadGameFromStorage,
   LocalLoopbackTransport,
-  saveGameToStorage,
   startCampaignForPlayer,
   stepSimulation,
-  type SaveSlotId,
 } from "./engine/simulation";
+import { hasSavedGame, migrateOldSaves } from "./engine/saves";
 import type {
   CityId,
   CyberAbilityId,
@@ -42,6 +38,7 @@ import { EventDialog } from "./ui/event-dialog";
 import { LobbyOverlay } from "./ui/lobby-overlay";
 import { SaveLoadDialog } from "./ui/save-load-dialog";
 import { SelectedUnitsPanel } from "./ui/selected-units-panel";
+import { MapLegend } from "./ui/map-legend";
 import { TopTelemetryBar, type SimSpeed } from "./ui/top-telemetry-bar";
 import { UnitActionBar } from "./ui/unit-action-bar";
 import { WorldWireTicker } from "./ui/world-wire-ticker";
@@ -67,7 +64,7 @@ export default function HegemonPage() {
   const [expandSignal, setExpandSignal] = useState(0);
   const [deployCityId, setDeployCityId] = useState<CityId | null>(null);
   const [synchronizeToT, setSynchronizeToT] = useState(true);
-  const [hasSaved, setHasSaved] = useState(() => hasSavedGameInStorage());
+  const [hasSaved, setHasSaved] = useState(() => hasSavedGame());
   const [saveDialogMode, setSaveDialogMode] = useState<"SAVE" | "LOAD" | null>(null);
   const [srStatus, setSrStatus] = useState("");
 
@@ -197,36 +194,60 @@ export default function HegemonPage() {
     [updateHud],
   );
 
-  const handleAssumeCommand = useCallback(
-    (nationId: NationId) => {
-      playTacticalSfx("CAPTURE");
-      const fresh = startCampaignForPlayer(stateRef.current!, nationId);
-      stateRef.current = fresh;
+  /** Switches the page to `next`, paused, with nothing selected, aimed or grouped from whatever was played before. */
+  const enterCampaign = useCallback(
+    (next: GameState) => {
+      const nationId = next.playerNationId;
+      stateRef.current = next;
       inLobbyRef.current = false;
       setInLobby(false);
       setDeployCityId(null);
       setSidebarCollapsed(false);
-      // Always start new campaigns paused (even after dismissing any Day-0 opening popup)
+      // Always start paused (even after dismissing any Day-0 opening popup)
       autoPausedByPopupRef.current = false;
       pausedRef.current = true;
       setPaused(true);
+      controlGroupsRef.current = {};
       updateHud({
         isLobby: false,
         inspectedNationId: nationId,
         selectedUnitIds: [],
         selectedCityId: null,
         selectedChokepointId: null,
+        marqueeRect: null,
+        frontlineDrawPoints: null,
+        strikeTargeting: null,
+        cyberTargeting: null,
+        paradropUnitId: null,
         settingSpawnPoint: false,
         hoveredBorderSpline: null,
+        moveNotice: null,
       });
       const geom = COUNTRY_GEOM_BY_ID[nationId];
       if (geom) {
         rendererRef.current?.panTo({ lon: geom.labelPos[0], lat: geom.labelPos[1] }, 3.0);
       }
-      setSrStatus(`Playing as ${fresh.nations[nationId]?.name ?? nationId}.`);
+      playTacticalSfx("CAPTURE");
       setUiRevision((v) => v + 1);
     },
     [updateHud],
+  );
+
+  const handleAssumeCommand = useCallback(
+    (nationId: NationId) => {
+      const fresh = startCampaignForPlayer(stateRef.current!, nationId);
+      enterCampaign(fresh);
+      setSrStatus(`Playing as ${fresh.nations[nationId]?.name ?? nationId}.`);
+    },
+    [enterCampaign],
+  );
+
+  const handleLoaded = useCallback(
+    (loaded: GameState) => {
+      enterCampaign(loaded);
+      setSrStatus(`Loaded ${loaded.nations[loaded.playerNationId]?.name ?? loaded.playerNationId}.`);
+    },
+    [enterCampaign],
   );
 
   const handleFocusCapital = useCallback(() => {
@@ -240,62 +261,10 @@ export default function HegemonPage() {
     }
   }, []);
 
-  const handleSaveGame = useCallback(() => {
-    if (!stateRef.current) return false;
-    const ok = saveGameToStorage(stateRef.current);
-    if (ok) {
-      setHasSaved(true);
-      playTacticalSfx("CLICK");
-      setSrStatus("Saved.");
-    }
-    return ok;
+  // Move saves from earlier versions over, then offer Load if there are any (or if moving them needs attention)
+  useEffect(() => {
+    void migrateOldSaves().then((outcome) => setHasSaved(hasSavedGame() || !outcome.ok));
   }, []);
-
-  const applyLoadedGameState = useCallback(
-    (loaded: GameState) => {
-      stateRef.current = loaded;
-      inLobbyRef.current = false;
-      setInLobby(false);
-      setDeployCityId(null);
-      setSidebarCollapsed(false);
-      autoPausedByPopupRef.current = false;
-      pausedRef.current = true;
-      setPaused(true);
-      updateHud({
-        isLobby: false,
-        inspectedNationId: loaded.playerNationId,
-        selectedUnitIds: [],
-        selectedCityId: null,
-        selectedChokepointId: null,
-        settingSpawnPoint: false,
-        hoveredBorderSpline: null,
-      });
-      const geom = COUNTRY_GEOM_BY_ID[loaded.playerNationId];
-      if (geom) {
-        rendererRef.current?.panTo({ lon: geom.labelPos[0], lat: geom.labelPos[1] }, 3.0);
-      }
-      playTacticalSfx("CAPTURE");
-      setSrStatus(`Loaded ${loaded.nations[loaded.playerNationId]?.name ?? loaded.playerNationId}.`);
-      setUiRevision((v) => v + 1);
-    },
-    [updateHud],
-  );
-
-  const handleLoadGame = useCallback(() => {
-    const loaded = loadGameFromStorage();
-    if (!loaded) return false;
-    applyLoadedGameState(loaded);
-    return true;
-  }, [applyLoadedGameState]);
-
-  const handleLoadSlot = useCallback(
-    (slotId: SaveSlotId) => {
-      const loaded = loadGameFromSlot(slotId);
-      if (!loaded) return;
-      applyLoadedGameState(loaded);
-    },
-    [applyLoadedGameState],
-  );
 
   // Mount Canvas2DMapRenderer + 60-144Hz Continuous Motion & Simulation Loop
   useEffect(() => {
@@ -597,7 +566,6 @@ export default function HegemonPage() {
           paused={paused}
           speed={speed}
           autoPauseEvents={autoPauseEvents}
-          hasSavedGame={hasSaved}
           onSetMapMode={(mode: MapMode) => updateHud({ mapMode: mode })}
           onTogglePause={() => {
             playTacticalSfx("CLICK");
@@ -615,8 +583,6 @@ export default function HegemonPage() {
             setPaused(false);
           }}
           onToggleAutoPause={() => setAutoPauseEvents((a) => !a)}
-          onSaveGame={handleSaveGame}
-          onLoadGame={handleLoadGame}
           onOpenSaveModal={() => {
             playTacticalSfx("CLICK");
             setSaveDialogMode("SAVE");
@@ -638,6 +604,7 @@ export default function HegemonPage() {
             className="heg-canvas"
             aria-label="Interactive world strategic command map"
           />
+          {!inLobby && <MapLegend mapMode={hud.mapMode} />}
         </div>
 
         {inLobby ? (
@@ -718,14 +685,14 @@ export default function HegemonPage() {
         <SaveLoadDialog
           mode={saveDialogMode}
           state={state}
+          canSave={!inLobby}
           onClose={() => setSaveDialogMode(null)}
           onSaved={(name) => {
             playTacticalSfx("CLICK");
-            setHasSaved(true);
             setSrStatus(`Saved ${name}.`);
           }}
-          onLoadSlot={handleLoadSlot}
-          onSlotsChanged={() => setHasSaved(hasSavedGameInStorage())}
+          onLoaded={handleLoaded}
+          onSlotsChanged={() => setHasSaved(hasSavedGame())}
         />
       </main>
 

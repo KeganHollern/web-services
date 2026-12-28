@@ -72,25 +72,12 @@ export function LobbyOverlay({
   const nation = state.nations[selectedNationId];
   const geom = COUNTRY_GEOM_BY_ID[selectedNationId];
 
-  const unitCount = useMemo(() => {
-    let count = 0;
-    for (const u of Object.values(state.units)) {
-      if (
-        u.nationId === selectedNationId &&
-        u.hp > 0 &&
-        !isRegionalSupportUnitType(u.type)
-      ) {
-        count++;
-      }
-    }
-    return count;
-  }, [selectedNationId, state.units]);
+  const unitCount = Object.values(state.units).filter(
+    (u) => u.nationId === selectedNationId && u.hp > 0 && !isRegionalSupportUnitType(u.type),
+  ).length;
 
-  const regionalCount = useMemo(() => {
-    const reg = nation?.regional;
-    if (!reg) return 0;
-    return reg.DRONES + reg.PLANES + reg.SRBM;
-  }, [nation]);
+  const reg = nation?.regional;
+  const regionalCount = reg ? reg.DRONES + reg.PLANES + reg.SRBM : 0;
 
   const sortedCountries = useMemo(
     () => [...WORLD_COUNTRIES].sort((a, b) => a.name.localeCompare(b.name)),

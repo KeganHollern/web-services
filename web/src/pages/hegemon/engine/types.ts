@@ -82,6 +82,8 @@ export interface UnitState {
   targetUnitId?: UnitId;
   targetCityId?: CityId;
   engagedWithId?: UnitId;
+  /** Worn out in combat. It pulls back once by itself, then does what it is told until it has rested. */
+  isExhausted?: boolean;
   isInsurgent?: boolean;
   encircled: boolean;
   /** True while a ground/strategic force is embarked on sea-lift transports crossing water. */
@@ -169,8 +171,7 @@ export interface OccupationRecord {
   originalOwnerId: NationId;
   occupierId: NationId;
   law: OccupationLaw;
-  resistance: number; // 0..100
-  compliance: number; // 0..100
+  resistance: number; // 0..100, population-weighted average of the places held
   garrisonFulfillment: number; // 0..1
   highResistanceDays: number;
   inExile: boolean;
@@ -189,12 +190,21 @@ export type CeasefireTerms = "RETAIN_GAINS" | "RESTORE_BORDERS";
 
 export type BlocId = "WESTERN_NATO" | "EURASIAN_BRICS" | "NON_ALIGNED";
 
+/** One side of a signed swap. Amounts are daily income, fixed on the day of signing. */
+export interface TradeDeal {
+  gives: ResourceKey;
+  givesAmount: number;
+  gets: ResourceKey;
+  getsAmount: number;
+  signedDay: number;
+}
+
 export interface BilateralEdge {
   stance: DiploStance;
   relation: number; // -100..+100
   threat: number; // 0..100 (how much target fears actor -> stored on observer or directed)
   tariffExtra: number; // 0..1.0
-  resourcePact?: ResourceKey;
+  tradeDeal?: TradeDeal;
   guarantee: boolean;
   advisorTier: 0 | 1 | 2 | 3;
   fundingOpposition: boolean;
@@ -255,6 +265,47 @@ export interface CityState {
   encircled: boolean;
   nuclearFalloutTicks: number;
   fortLevel?: number; // 0..3 urban fortifications
+  resistance?: number; // 0..100 while held by a foreign country
+  resistanceHolderId?: NationId; // whose rule that resistance is against
+}
+
+/** A natural oil or mineral site on terrain. Its income goes to whoever holds the ground. */
+export interface ResourceDepositState {
+  id: string;
+  countryId: NationId;
+  controllerId: NationId;
+  resource: ResourceKey;
+  name: string;
+  pos: GeoPoint;
+  amount: number;
+  resistance?: number;
+  resistanceHolderId?: NationId;
+}
+
+/** Where a nation's daily income of one resource comes from and goes to. */
+export interface ResourceFlow {
+  home: number; // cities and deposits held
+  dealsIn: number;
+  dealsOut: number;
+  market: number; // bought on the open market
+  army: number; // part of the nation's use that goes to its armed forces
+}
+
+export type NationModifierStat =
+  | "ENG_INCOME"
+  | "MIN_INCOME"
+  | "CHIP_INCOME"
+  | "GROWTH"
+  | "MIL_IC"
+  | "RD"
+  | "BOND_YIELD"
+  | "CREDIT_NOTCHES";
+
+/** A lasting effect from an event, applied again by each daily economy pass. */
+export interface NationModifier {
+  stat: NationModifierStat;
+  value: number;
+  untilDay?: number; // absent = permanent
 }
 
 export interface ChokepointState {
@@ -351,6 +402,7 @@ export interface NationState {
   resourceDemand: Record<ResourceKey, number>;
   resourceNet: Record<ResourceKey, number>;
   resourceShortage: Record<ResourceKey, number>; // 0..1
+  resourceFlow?: Record<ResourceKey, ResourceFlow>;
   stockpile: Record<ResourceKey, number>;
   stockpileCap: Record<ResourceKey, number>;
   stockpileMode: Record<ResourceKey, StockpileMode>;
@@ -376,6 +428,7 @@ export interface NationState {
   // Occupation of foreign countries held by this nation (keyed by occupied countryId)
   occupations: Record<NationId, OccupationRecord>;
   flags: Record<string, CountryFlagValue>;
+  modifiers?: NationModifier[];
 }
 
 export interface OccupationContourSnapshot {
@@ -451,7 +504,13 @@ export interface DelayedEventEntry {
   context?: Record<string, string | number | boolean>;
 }
 
-export type MapMode = "POLITICAL" | "DIPLOMATIC" | "SUPPLY" | "STRATCOM";
+export type MapMode =
+  | "POLITICAL"
+  | "DIPLOMATIC"
+  | "SUPPLY"
+  | "STRATCOM"
+  | "RESISTANCE"
+  | "RESOURCES";
 
 export interface GameState {
   version: 1;
@@ -468,9 +527,11 @@ export interface GameState {
   globalEscalation: number; // GEI 0..100
   natoCohesion: number; // 0..100 (starts at 68 in Nov 2024)
   spotPrices: Record<ResourceKey, number>;
+  priceShocks?: Partial<Record<ResourceKey, number>>; // event multipliers easing back to 1
 
   nations: Record<NationId, NationState>;
   cities: Record<CityId, CityState>;
+  deposits: Record<string, ResourceDepositState>;
   chokepoints: Record<ChokepointId, ChokepointState>;
   units: Record<UnitId, UnitState>;
   strikes: Record<StrikeId, StrikeState>;
@@ -559,7 +620,7 @@ export type GameCommand =
         | "ISSUE_ULTIMATUM"
         | "GUARANTEE_INDEPENDENCE"
         | "DISRUPT_CHOKEPOINT";
-      resource?: ResourceKey;
+      resource?: ResourceKey; // what SIGN_RESOURCE_PACT asks the target for
       chokepointId?: ChokepointId;
       volunteerUnitId?: UnitId;
       warEnemyId?: NationId;

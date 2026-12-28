@@ -10,14 +10,27 @@ import {
   getChokepointAoERadiusKm,
 } from "./conflict";
 import {
-  OCCUPATION_LAW_SPECS,
-  areAtWar,
   isNationAtWar,
   pickUnitDeployPosition,
   pushNewsWire,
   spawnUnitForNation,
 } from "./diplomacy";
+import { computeArmyUse, getCivilianUse } from "./consumption";
 import { clamp, haversineKm } from "./geo";
+import {
+  fadePriceShocks,
+  INCOME_STAT,
+  pruneNationModifiers,
+  sumNationModifiers,
+} from "./modifiers";
+import {
+  ensureOccupationRecord,
+  getSiteResistance,
+  getSiteYield,
+  isOccupiedSite,
+  syncHeldSites,
+} from "./occupation";
+import { computeTradeFlows, pruneTradeDeals } from "./trade";
 import { addRegionalSupportForUnitType, upgradeNationUnits } from "./warfare";
 import type {
   CreditRating,
@@ -48,6 +61,13 @@ export const MOBILIZATION_POP_RATIO: readonly [number, number, number, number] =
   0.06,
 ];
 export const MAX_PARALLEL_BUILD_LINES = 3;
+/** Daily imports of each resource that the open market always covers when goods can get through. */
+const MARKET_FULL_COVER = 1.5;
+const MARKET_COVER_SHARE = 0.62;
+/** How much the market prices in stock held back from sale. Keeps a normal day near base prices. */
+const PRICE_TIGHTNESS = 1.2;
+/** Running dry always hurts a little, however small the gap. */
+const MIN_SHORTAGE = 0.2;
 const VALID_TARIFF_TIERS: readonly (0 | 0.1 | 0.25 | 0.5)[] = [0, 0.1, 0.25, 0.5];
 
 function isCyberFlagActive(nation: NationState, flagKey: string, currentDay: number): boolean {
@@ -56,22 +76,34 @@ function isCyberFlagActive(nation: NationState, flagKey: string, currentDay: num
   return f.expiresOnDay === undefined || currentDay < f.expiresOnDay;
 }
 
+/** Occupied people barely enlist: 1% of normal at full resistance, 2% as it nears zero. */
+function getOccupiedRecruitShare(resistance: number): number {
+  return resistance <= 0 ? 1 : 0.02 - 0.01 * (resistance / 100);
+}
+
 export function computeNationManpowerCapK(state: GameState, nation: NationState): number {
-  let controlledPopM = 0;
   let corePopTotalM = 0;
   let corePopHeldM = 0;
+  const cityPopByCountry: Record<NationId, number> = {};
   for (const city of Object.values(state.cities)) {
+    cityPopByCountry[city.countryId] = (cityPopByCountry[city.countryId] ?? 0) + city.popM;
     if (city.countryId === nation.id) {
       corePopTotalM += city.popM;
       if (city.controllerId === nation.id) {
         corePopHeldM += city.popM;
       }
-    } else if (city.controllerId === nation.id) {
-      controlledPopM += city.popM * 0.25;
     }
   }
+  let foreignPopM = 0;
+  for (const city of Object.values(state.cities)) {
+    if (city.countryId === nation.id || city.controllerId !== nation.id) continue;
+    // A city stands for its share of the whole country's people, the same way home cities do.
+    const countryPopM = state.nations[city.countryId]?.popM ?? city.popM;
+    const share = city.popM / Math.max(0.01, cityPopByCountry[city.countryId] ?? city.popM);
+    foreignPopM += countryPopM * share * getOccupiedRecruitShare(getSiteResistance(state, city));
+  }
   const coreRatio = corePopTotalM > 0 ? clamp(corePopHeldM / corePopTotalM, 0.15, 1) : 1;
-  const effectivePopM = Math.max(0.2, nation.popM * coreRatio + controlledPopM);
+  const effectivePopM = Math.max(0.2, nation.popM * coreRatio + foreignPopM);
   const ratio = MOBILIZATION_POP_RATIO[nation.mobilizationTier] ?? 0.005;
   const totalMobilizableK = effectivePopM * 1000 * ratio;
 
@@ -96,6 +128,10 @@ interface InternalMacroMetrics {
   readonly moneyPrintRatio: number;
 }
 
+function round2(v: number): number {
+  return Math.round(v * 100) / 100;
+}
+
 function safeNum(v: number, fallback = 0): number {
   return Number.isFinite(v) ? v : fallback;
 }
@@ -106,6 +142,13 @@ export function dsiToCreditRating(dsi: number): CreditRating {
   if (dsi < 1.25) return "A";
   if (dsi < 1.8) return "BBB";
   return "JUNK";
+}
+
+const CREDIT_LADDER: readonly CreditRating[] = ["AAA", "AA", "A", "BBB", "JUNK"];
+
+function lowerCreditRating(rating: CreditRating, notches: number): CreditRating {
+  const idx = CREDIT_LADDER.indexOf(rating) + Math.max(0, Math.round(notches));
+  return CREDIT_LADDER[Math.min(CREDIT_LADDER.length - 1, idx)];
 }
 
 function computeFiscalTradeRevenueB(nation: NationState, state: GameState, gdpB: number): number {
@@ -125,15 +168,16 @@ function computeFiscalTradeRevenueB(nation: NationState, state: GameState, gdpB:
     Math.max(0.32, 1 - effTariff * 1.1) * (nation.swiftSanctioned ? 0.55 : 1.0);
   const tariffRevB = dailyImportBaseB * effTariff * tradeVolumeFactor;
 
-  // 2. Bilateral resource pact trade dividend
-  let pactTradeBonusB = 0;
-  for (const [peerId, edge] of Object.entries(nation.relations)) {
-    if (!edge.resourcePact) continue;
-    const peer = state.nations[peerId];
-    if (!peer || !peer.alive || areAtWar(state, nation.id, peerId)) continue;
-    pactTradeBonusB += Math.min(0.45, Math.sqrt(Math.min(gdpB, Math.max(1, peer.gdpB))) * 0.012);
+  // 2. Customs income on goods moving under signed trade deals
+  let dealVolume = 0;
+  for (const edge of Object.values(nation.relations)) {
+    const deal = edge.tradeDeal;
+    if (!deal) continue;
+    dealVolume +=
+      deal.givesAmount * safeNum(state.spotPrices?.[deal.gives], BASE_SPOT_PRICES[deal.gives]) +
+      deal.getsAmount * safeNum(state.spotPrices?.[deal.gets], BASE_SPOT_PRICES[deal.gets]);
   }
-  pactTradeBonusB = Math.min(1.6, pactTradeBonusB);
+  const dealCustomsB = dealVolume * 0.5 * TRADE_UNIT_TO_DAILY_B;
 
   // 3. Net strategic resource export windfall / import fiscal burden
   const exportSanctionDiscount = nation.swiftSanctioned ? 0.65 : 1.0;
@@ -150,7 +194,7 @@ function computeFiscalTradeRevenueB(nation: NationState, state: GameState, gdpB:
     }
   }
 
-  return tariffRevB + pactTradeBonusB + netResourceExportRevB;
+  return tariffRevB + dealCustomsB + netResourceExportRevB;
 }
 
 function computeMacroMetrics(
@@ -187,7 +231,11 @@ function computeMacroMetrics(
     (hasAgiT4 ? 0.015 : 0) -
     engShortage * 0.03 -
     mobilizationTier * 0.012;
-  const estAnnualGrowth = clamp(rawGrowth, -0.25, 0.18);
+  const estAnnualGrowth = clamp(
+    rawGrowth + sumNationModifiers(nation, "GROWTH", state.day),
+    -0.25,
+    0.18,
+  );
 
   // Debt Stress Index (DSI) & Sovereign Bond Yield
   const rawDsi =
@@ -198,7 +246,12 @@ function computeMacroMetrics(
     0.3 * (stability / 100);
   const dsi = clamp(rawDsi, 0, 8);
   const effectiveYield = clamp(
-    Math.max(0.005, interestRate + Math.max(0, (dsi - 0.8) * 0.065)),
+    Math.max(
+      0.005,
+      interestRate +
+        Math.max(0, (dsi - 0.8) * 0.065) +
+        sumNationModifiers(nation, "BOND_YIELD", state.day),
+    ),
     0.005,
     0.45,
   );
@@ -359,18 +412,17 @@ function updateChokepointDisruptions(state: GameState): void {
 export function stepDailyEconomy(state: GameState): void {
   // 1. Update all 7 maritime chokepoints
   updateChokepointDisruptions(state);
+  fadePriceShocks(state);
+  syncHeldSites(state);
 
-  // 2. Single pass over active units for upkeep & military fuel consumption
+  // 2. Single pass over active units for upkeep
   const upkeepByNation: Record<NationId, number> = {};
-  const fuelByNation: Record<NationId, number> = {};
   for (const unit of Object.values(state.units)) {
     const bp = UNIT_BLUEPRINTS[unit.type];
     if (!bp) continue;
     if (!unit.isInsurgent) {
       upkeepByNation[unit.nationId] = (upkeepByNation[unit.nationId] ?? 0) + bp.upkeepMilIC;
     }
-    const postureFuelMod = unit.posture === "HOLD" ? 0.65 : 1.0;
-    fuelByNation[unit.nationId] = (fuelByNation[unit.nationId] ?? 0) + bp.fuelUse * postureFuelMod;
   }
 
   // Reset per-nation aggregated GDP & resource supplies before summing cities
@@ -379,14 +431,9 @@ export function stepDailyEconomy(state: GameState): void {
     const regionalUpkeep = reg
       ? 0.08 * reg.DRONES + 0.18 * reg.PLANES + 0.14 * reg.AIR_DEFENSE + 0.22 * reg.SRBM
       : 0;
-    const regionalFuel = reg
-      ? 0.12 * reg.DRONES + 0.35 * reg.PLANES + 0.1 * reg.AIR_DEFENSE + 0.15 * reg.SRBM
-      : 0;
-    if (regionalFuel > 0) {
-      fuelByNation[nation.id] = (fuelByNation[nation.id] ?? 0) + regionalFuel;
-    }
     nation.activeUpkeepIC =
       Math.round(((upkeepByNation[nation.id] ?? 0) + regionalUpkeep) * 100) / 100;
+    pruneNationModifiers(nation, state.day);
     nation.gdpB = 0;
     nation.resourceSupply.ENG = 0;
     nation.resourceSupply.MIN = 0;
@@ -400,7 +447,8 @@ export function stepDailyEconomy(state: GameState): void {
     const controller = state.nations[city.controllerId];
     if (!controller || !controller.alive) continue;
 
-    if (city.countryId === controller.id) {
+    const isSettled = !isOccupiedSite(state, city) || getSiteResistance(state, city) <= 0;
+    if (isSettled) {
       const dailyGrowthFactor = 1 + clamp(safeNum(controller.gdpGrowthAnnual, 0.02), -0.2, 0.16) / 365;
       city.baseGdpB = Math.max(0.1, city.baseGdpB * dailyGrowthFactor);
     }
@@ -413,49 +461,26 @@ export function stepDailyEconomy(state: GameState): void {
         ? ((city.infraLevel - 1.0) / 0.25) * 0.8 * city.nodeHealth * falloutMod
         : 0;
 
-    const isCoreOrPuppet =
-      city.countryId === controller.id ||
-      state.nations[city.countryId]?.puppetOf === controller.id;
-
-    if (isCoreOrPuppet) {
-      controller.gdpB += rawCityGdp;
-      controller.resourceSupply.ENG += city.baseResources.ENG * supplyHealthMod;
-      controller.resourceSupply.MIN += city.baseResources.MIN * supplyHealthMod;
-      controller.resourceSupply.CHIP += city.baseResources.CHIP * supplyHealthMod;
-      if (rawInfraBonusIC > 0) {
-        infraMilIcBonusByNation[controller.id] =
-          (infraMilIcBonusByNation[controller.id] ?? 0) + rawInfraBonusIC;
-      }
-    } else {
-      const occ = controller.occupations[city.countryId];
-      const law = occ?.law ?? "MILITARY_GOVERNOR";
-      const spec = OCCUPATION_LAW_SPECS[law];
-      const compliance = clamp(occ?.compliance ?? 8, 0, 100);
-      const resistance = clamp(occ?.resistance ?? 25, 0, 100);
-
-      const gdpYield = clamp(
-        0.25 + 0.65 * (compliance / 100) - 0.3 * (resistance / 100) + spec.gdpYieldMod,
-        0.05,
-        0.95,
-      );
-      const resYield = clamp(
-        0.35 + 0.6 * (compliance / 100) - 0.35 * (resistance / 100) + spec.resourceYieldMod,
-        0.05,
-        1.0,
-      );
-
-      controller.gdpB += rawCityGdp * gdpYield;
-      controller.resourceSupply.ENG += city.baseResources.ENG * supplyHealthMod * resYield;
-      controller.resourceSupply.MIN += city.baseResources.MIN * supplyHealthMod * resYield;
-      controller.resourceSupply.CHIP += city.baseResources.CHIP * supplyHealthMod * resYield;
-      if (rawInfraBonusIC > 0) {
-        infraMilIcBonusByNation[controller.id] =
-          (infraMilIcBonusByNation[controller.id] ?? 0) + rawInfraBonusIC * gdpYield;
-      }
+    // Occupied cities pay out only what resistance leaves: 50% resistance, 50% income.
+    const siteYield = getSiteYield(state, city);
+    controller.gdpB += rawCityGdp * siteYield;
+    for (const r of RESOURCE_KEYS) {
+      controller.resourceSupply[r] += city.baseResources[r] * supplyHealthMod * siteYield;
+    }
+    if (rawInfraBonusIC > 0) {
+      infraMilIcBonusByNation[controller.id] =
+        (infraMilIcBonusByNation[controller.id] ?? 0) + rawInfraBonusIC * siteYield;
     }
   }
 
+  for (const deposit of Object.values(state.deposits)) {
+    const holder = state.nations[deposit.controllerId];
+    if (!holder?.alive) continue;
+    holder.resourceSupply[deposit.resource] += deposit.amount * getSiteYield(state, deposit);
+  }
+
   // Apply tech multipliers, reshoring bonus, and compute resourceDemand per nation
+  const armyUseByNation = computeArmyUse(state);
   for (const nation of Object.values(state.nations)) {
     if (!nation.alive) {
       nation.gdpB = 0;
@@ -498,11 +523,13 @@ export function stepDailyEconomy(state: GameState): void {
       nation.resourceSupply.CHIP *= 1.3;
     }
 
-    nation.resourceSupply.ENG = Math.round(nation.resourceSupply.ENG * 100) / 100;
-    nation.resourceSupply.MIN = Math.round(nation.resourceSupply.MIN * 100) / 100;
-    nation.resourceSupply.CHIP = Math.round(nation.resourceSupply.CHIP * 100) / 100;
+    for (const r of RESOURCE_KEYS) {
+      const bonus = sumNationModifiers(nation, INCOME_STAT[r], state.day);
+      nation.resourceSupply[r] =
+        Math.round(Math.max(0, nation.resourceSupply[r] + bonus) * 100) / 100;
+    }
 
-    // Resource demand: GDP baseline + active military fuelUse + unit/warhead construction & R&D
+    // Resource demand: civilians + the army + unit/warhead construction + research
     const civRationMod = nation.mobilizationTier === 3 ? 0.75 : 1.0;
 
     let prodEng = 0;
@@ -528,19 +555,12 @@ export function stepDailyEconomy(state: GameState): void {
       prodChip += 2.5 * activeCentrifuges;
     }
 
-    const rdChipDemand =
-      (nation.activeResearch ? 0.35 + nation.dailyRD * 0.14 : nation.dailyRD * 0.06) +
-      nation.gdpB * nation.milSpendShare * 0.015;
-    const milMinDemand =
-      prodMin + nation.gdpB * nation.milSpendShare * 0.022 * (1 + nation.mobilizationTier * 0.2);
-
-    nation.resourceDemand.ENG =
-      Math.round((nation.gdpB * 0.0112 * civRationMod + (fuelByNation[nation.id] ?? 0) + prodEng) * 100) /
-      100;
-    nation.resourceDemand.MIN =
-      Math.round((nation.gdpB * 0.0115 + milMinDemand) * 100) / 100;
-    nation.resourceDemand.CHIP =
-      Math.round((nation.gdpB * 0.0062 * civRationMod + prodChip + rdChipDemand) * 100) / 100;
+    const civil = getCivilianUse(nation.gdpB);
+    const army = armyUseByNation[nation.id];
+    const research = nation.activeResearch ? 0.35 + nation.dailyRD * 0.14 : nation.dailyRD * 0.06;
+    nation.resourceDemand.ENG = round2(civil.ENG * civRationMod + army.ENG + prodEng);
+    nation.resourceDemand.MIN = round2(civil.MIN + army.MIN + prodMin);
+    nation.resourceDemand.CHIP = round2(civil.CHIP * civRationMod + army.CHIP + prodChip + research);
   }
 
   // 4. Clear Global Resource Trade & Automatic Stockpiles (+ stockpiles, - drains; 0 = real shortages!)
@@ -574,6 +594,30 @@ export function stepDailyEconomy(state: GameState): void {
     );
   }
 
+  // Signed deals move income between countries before anyone turns to the open market
+  pruneTradeDeals(state);
+  const tradeFlows = computeTradeFlows(state);
+  for (const nation of Object.values(state.nations)) {
+    const flow = tradeFlows[nation.id];
+    nation.resourceFlow = {
+      ENG: { home: 0, dealsIn: 0, dealsOut: 0, market: 0, army: 0 },
+      MIN: { home: 0, dealsIn: 0, dealsOut: 0, market: 0, army: 0 },
+      CHIP: { home: 0, dealsIn: 0, dealsOut: 0, market: 0, army: 0 },
+    };
+    if (!nation.alive) continue;
+    for (const r of RESOURCE_KEYS) {
+      const home = nation.resourceSupply[r];
+      nation.resourceFlow[r] = {
+        home,
+        dealsIn: round2(flow.dealsIn[r]),
+        dealsOut: round2(flow.dealsOut[r]),
+        market: 0,
+        army: round2(armyUseByNation[nation.id][r]),
+      };
+      nation.resourceSupply[r] = Math.max(0, home - flow.dealsOut[r] + flow.dealsIn[r]);
+    }
+  }
+
   for (const r of RESOURCE_KEYS) {
     let globalDemand = 0;
     let rawAccessibleSupply = 0;
@@ -602,8 +646,9 @@ export function stepDailyEconomy(state: GameState): void {
     const accessibleSupply = Math.max(1, rawAccessibleSupply * transitKeep);
     const effectiveExportPool = globalExportPool * transitKeep;
 
-    const priceMult = clamp(Math.pow(globalDemand / Math.max(1, accessibleSupply), 1.4), 0.55, 4.5);
-    const spotPrice = Math.round(BASE_SPOT_PRICES[r] * priceMult * 100) / 100;
+    const priceMult = clamp(Math.pow((globalDemand * PRICE_TIGHTNESS) / Math.max(1, accessibleSupply), 1.4), 0.55, 4.5);
+    const spotPrice =
+      Math.round(BASE_SPOT_PRICES[r] * priceMult * (state.priceShocks?.[r] ?? 1) * 100) / 100;
     state.spotPrices[r] = spotPrice;
 
     const globalImportFillRatio =
@@ -614,16 +659,6 @@ export function stepDailyEconomy(state: GameState): void {
       const domesticSupply = nation.resourceSupply[r];
       const demand = nation.resourceDemand[r];
 
-      // Resource pacts add direct partner supply
-      let pactSupplyBonus = 0;
-      for (const [peerId, edge] of Object.entries(nation.relations)) {
-        if (edge.resourcePact !== r) continue;
-        const peer = state.nations[peerId];
-        if (peer?.alive && !areAtWar(state, nation.id, peerId)) {
-          pactSupplyBonus += Math.max(1.2, demand * 0.24);
-        }
-      }
-
       const drag = sanctionDragByNation[nation.id] ?? 0;
       let tradeAccess = globalImportFillRatio * (1 - drag * 0.85) * (1 - nation.baseTariff * 0.35);
       if (nation.creditRating === "JUNK" && nation.treasuryB <= 0.5) {
@@ -631,11 +666,15 @@ export function stepDailyEconomy(state: GameState): void {
       }
       tradeAccess = clamp(tradeAccess, 0, 1);
 
-      // Commercial market covers part of peacetime domestic gap; war fleets, sanctions, or high consumption drain stockpiles!
-      const rawGap = Math.max(0, demand - (domesticSupply + pactSupplyBonus));
-      const commercialImports = rawGap * 0.62 * tradeAccess;
-      const effectiveSupply = Math.round((domesticSupply + pactSupplyBonus + commercialImports) * 100) / 100;
+      // Merchants cover small needs in full and part of anything larger. The rest takes a deal, or drains the stockpile.
+      const rawGap = Math.max(0, demand - domesticSupply);
+      const smallNeed = Math.min(rawGap, MARKET_FULL_COVER);
+      const commercialImports = (smallNeed + (rawGap - smallNeed) * MARKET_COVER_SHARE) * tradeAccess;
+      const effectiveSupply = Math.round((domesticSupply + commercialImports) * 100) / 100;
       nation.resourceSupply[r] = effectiveSupply;
+      if (nation.resourceFlow) {
+        nation.resourceFlow[r].market = Math.round(commercialImports * 100) / 100;
+      }
 
       const net = Math.round((effectiveSupply - demand) * 100) / 100;
       nation.resourceNet[r] = net;
@@ -658,7 +697,7 @@ export function stepDailyEconomy(state: GameState): void {
           nation.stockpile[r] = 0;
           const rawShortage = demand <= 0.01 ? 0 : unmet / Math.max(0.5, demand);
           nation.resourceShortage[r] = clamp(
-            Math.round(Math.max(0.45, rawShortage) * 1000) / 1000,
+            Math.round(Math.max(MIN_SHORTAGE, rawShortage) * 1000) / 1000,
             0,
             1,
           );
@@ -689,7 +728,10 @@ export function stepDailyEconomy(state: GameState): void {
     nation.gdpGrowthAnnual = Math.round(eq.estAnnualGrowth * 10000) / 10000;
     nation.dsi = Math.round(eq.dsi * 1000) / 1000;
     nation.effectiveYield = Math.round(eq.effectiveYield * 10000) / 10000;
-    nation.creditRating = dsiToCreditRating(eq.dsi);
+    nation.creditRating = lowerCreditRating(
+      dsiToCreditRating(eq.dsi),
+      sumNationModifiers(nation, "CREDIT_NOTCHES", state.day),
+    );
 
     if (dailySurplusB >= 0) {
       if (nation.debtB > 0 && eq.dsi > 0.85) {
@@ -768,8 +810,10 @@ export function stepDailyEconomy(state: GameState): void {
     // Military Industrial Capacity (dailyMilIC) & R&D (dailyRD) output
     const cityInfraBonusIC = infraMilIcBonusByNation[nation.id] ?? 0;
     const out = computeGrossDailyMilOutput(nation, cityInfraBonusIC);
-    nation.dailyRD = out.dailyRD;
-    nation.dailyMilIC = out.dailyMilIC;
+    nation.dailyRD =
+      Math.round((out.dailyRD + sumNationModifiers(nation, "RD", state.day)) * 1000) / 1000;
+    nation.dailyMilIC =
+      Math.round((out.dailyMilIC + sumNationModifiers(nation, "MIL_IC", state.day)) * 1000) / 1000;
   }
 
   // 6. Passive city repair (+0.003/day, +45% w/ LOGISTICS_T1), supplyDamage & nuclearFalloutTicks decay (3x slower campaign pacing)
@@ -999,23 +1043,8 @@ export function completeReadyProductionAndResearch(state: GameState): void {
           addRegionalSupportForUnitType(nation, item.unitType, 1);
         } else {
           const targetDeployCity = state.cities[item.deployCityId];
-          if (
-            targetDeployCity &&
-            targetDeployCity.controllerId === nation.id &&
-            targetDeployCity.countryId !== nation.id &&
-            state.nations[targetDeployCity.countryId]?.puppetOf !== nation.id &&
-            !nation.occupations[targetDeployCity.countryId]
-          ) {
-            nation.occupations[targetDeployCity.countryId] = {
-              originalOwnerId: targetDeployCity.countryId,
-              occupierId: nation.id,
-              law: "LOCAL_AUTONOMY",
-              resistance: 24,
-              compliance: 18,
-              garrisonFulfillment: 1,
-              highResistanceDays: 0,
-              inExile: false,
-            };
+          if (targetDeployCity?.controllerId === nation.id && isOccupiedSite(state, targetDeployCity)) {
+            ensureOccupationRecord(state, nation.id, targetDeployCity.countryId);
           }
           const deployPos = pickUnitDeployPosition(state, nation.id, item.deployCityId, bp.domain);
           spawnUnitForNation(state, nation.id, item.unitType, deployPos);
@@ -1096,8 +1125,8 @@ export function applyPolicyCommand(
       }
       // Immediately refresh dailyMilIC & dailyRD so Military Factory capacity updates in 0ms!
       const freshOut = computeGrossDailyMilOutput(nation);
-      nation.dailyMilIC = freshOut.dailyMilIC;
-      nation.dailyRD = freshOut.dailyRD;
+      nation.dailyMilIC = freshOut.dailyMilIC + sumNationModifiers(nation, "MIL_IC", state.day);
+      nation.dailyRD = freshOut.dailyRD + sumNationModifiers(nation, "RD", state.day);
       break;
     }
 
@@ -1135,7 +1164,9 @@ export function applyPolicyCommand(
       nation.treasuryB = Math.round((nation.treasuryB - costB) * 100) / 100;
 
       const falloutMod = city.nuclearFalloutTicks > 0 ? 0.25 : 1.0;
-      const supplyHealthMod = city.nodeHealth * (1 - city.supplyDamage * 0.35) * falloutMod;
+      const siteYield = getSiteYield(state, city);
+      const supplyHealthMod =
+        city.nodeHealth * (1 - city.supplyDamage * 0.35) * falloutMod * siteYield;
 
       if (cmd.kind === "INFRA") {
         const prevInfra = city.infraLevel;
@@ -1143,12 +1174,14 @@ export function applyPolicyCommand(
         const addedInfra = city.infraLevel - prevInfra;
         nation.gdpB = Math.max(
           0.5,
-          Math.round((nation.gdpB + city.baseGdpB * addedInfra * city.nodeHealth * falloutMod) * 100) /
-            100,
+          Math.round(
+            (nation.gdpB + city.baseGdpB * addedInfra * city.nodeHealth * falloutMod * siteYield) * 100,
+          ) / 100,
         );
         nation.dailyMilIC =
           Math.round(
-            (nation.dailyMilIC + (addedInfra / 0.25) * 0.8 * city.nodeHealth * falloutMod) * 1000,
+            (nation.dailyMilIC + (addedInfra / 0.25) * 0.8 * city.nodeHealth * falloutMod * siteYield) *
+              1000,
           ) / 1000;
         for (const r of RESOURCE_KEYS) {
           nation.stockpileCap[r] = Math.round(nation.stockpileCap[r] * 1.15 * 10) / 10;
@@ -1161,7 +1194,7 @@ export function applyPolicyCommand(
           Math.round((nation.resourceSupply.ENG - nation.resourceDemand.ENG) * 100) / 100;
       } else if (cmd.kind === "CHIP_FAB") {
         city.baseResources.CHIP = Math.round((city.baseResources.CHIP + 12) * 100) / 100;
-        const chipMult = nation.researchedTechs.includes("AI_CHIPS_T1") ? 1.25 : 1.0;
+        const chipMult = nation.researchedTechs.includes("AI_CHIPS_T1") ? 1.3 : 1.0;
         nation.resourceSupply.CHIP =
           Math.round((nation.resourceSupply.CHIP + 12 * chipMult * supplyHealthMod) * 100) / 100;
         nation.resourceNet.CHIP =

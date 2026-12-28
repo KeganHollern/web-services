@@ -1,5 +1,4 @@
 import { X } from "lucide-react";
-import { useMemo } from "react";
 
 import {
   isRegionalSupportUnitType,
@@ -10,6 +9,7 @@ import {
   getChokepointAoERadiusKm,
   isNationDisruptingChokepoint,
 } from "../engine/conflict";
+import { getSiteResistance, isOccupiedSite } from "../engine/occupation";
 import type {
   CityId,
   GameCommand,
@@ -62,6 +62,16 @@ function isAutoFireUnitType(type: UnitType): boolean {
   );
 }
 
+function groupUnitsByType(units: readonly UnitState[]): Array<[UnitType, UnitState[]]> {
+  const counts = new Map<UnitType, UnitState[]>();
+  for (const u of units) {
+    const list = counts.get(u.type);
+    if (list) list.push(u);
+    else counts.set(u.type, [u]);
+  }
+  return Array.from(counts.entries());
+}
+
 export function UnitActionBar({
   state,
   hud,
@@ -70,29 +80,18 @@ export function UnitActionBar({
 }: UnitActionBarProps) {
   const player = state.nations[state.playerNationId];
 
-  const friendlyUnits = useMemo(() => {
-    if (!player) return [];
-    return hud.selectedUnitIds
-      .map((id) => state.units[id])
-      .filter((u): u is UnitState =>
-        Boolean(
-          u &&
-            u.hp > 0 &&
-            u.nationId === player.id &&
-            !isRegionalSupportUnitType(u.type),
-        ),
-      );
-  }, [hud.selectedUnitIds, player, state.units]);
+  const friendlyUnits = hud.selectedUnitIds
+    .map((id) => state.units[id])
+    .filter((u): u is UnitState =>
+      Boolean(
+        u &&
+          u.hp > 0 &&
+          u.nationId === player?.id &&
+          !isRegionalSupportUnitType(u.type),
+      ),
+    );
 
-  const groupedUnits = useMemo(() => {
-    const counts = new Map<UnitType, UnitState[]>();
-    for (const u of friendlyUnits) {
-      const list = counts.get(u.type);
-      if (list) list.push(u);
-      else counts.set(u.type, [u]);
-    }
-    return Array.from(counts.entries());
-  }, [friendlyUnits]);
+  const groupedUnits = groupUnitsByType(friendlyUnits);
 
   const selectedCity = hud.selectedCityId ? state.cities[hud.selectedCityId] : null;
   const selectedChokepoint = hud.selectedChokepointId
@@ -160,15 +159,17 @@ export function UnitActionBar({
 
   const statusHint = hasBorderSplineHint
     ? "Right-click highlighted border to spread selected units along it"
-    : allRadar
-      ? "Crawls slowly · Offline while moving · Boosts SAMs when parked"
-      : allSam
-        ? "Short 260km radar · Pair with Radar dish for 620km defense"
-        : allAutoStrike
-          ? "Auto-fires on detected enemies in range"
-          : allNaval
-            ? "Right-click ocean · Auto-fires & projects defense in range"
-            : "Drag select · Right-click push · Right-drag frontline";
+    : friendlyUnits.some((u) => u.isExhausted)
+      ? "Exhausted · Needs rest away from the enemy · Follows your orders"
+      : allRadar
+        ? "Crawls slowly · Offline while moving · Boosts SAMs when parked"
+        : allSam
+          ? "Short 260km radar · Pair with Radar dish for 620km defense"
+          : allAutoStrike
+            ? "Auto-fires on detected enemies in range"
+            : allNaval
+              ? "Right-click ocean · Auto-fires & projects defense in range"
+              : "Drag select · Right-click push · Right-drag frontline";
 
   const targetingCaption = hud.settingSpawnPoint
     ? "⚑ Click your territory on the map to set Unit Spawn Point · Esc cancel"
@@ -294,14 +295,14 @@ export function UnitActionBar({
                 Oil {Math.round(selectedCity.baseResources.ENG)}
               </span>
             )}
-            {selectedCity.baseResources.MIN > 0 && (
-              <span className="heg-badge" data-tone="neutral">
-                Min {Math.round(selectedCity.baseResources.MIN)}
-              </span>
-            )}
             {selectedCity.baseResources.CHIP > 0 && (
               <span className="heg-badge" data-tone="teal">
                 Chips {Math.round(selectedCity.baseResources.CHIP)}
+              </span>
+            )}
+            {isOccupiedSite(state, selectedCity) && (
+              <span className="heg-badge" data-tone="warning">
+                Resistance {Math.round(getSiteResistance(state, selectedCity))}%
               </span>
             )}
             {(selectedCity.fortLevel ?? 0) > 0 && (

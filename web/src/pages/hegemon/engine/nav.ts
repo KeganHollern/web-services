@@ -41,6 +41,10 @@ interface NavGridData {
   readonly countryAnchorPoint: ReadonlyArray<GeoPoint>;
   /** 1 if any coastline or international polygon edge passes through/near this cell; 0 = 100% pure interior/open ocean! */
   readonly isBoundaryCell: Uint8Array;
+  /** `isBoundaryCell` grown by one cell: anywhere else, the nearest coast or border is at least a full cell away */
+  readonly isNearBoundary: Uint8Array;
+  /** Every coastline and border line touching a cell, as flat `[lon0, lat0, lon1, lat1, ...]` runs */
+  readonly borderLinesByCell: ReadonlyMap<number, readonly number[]>;
   /** Compact candidate country indices touching each boundary cell (empty for pure interior/ocean cells) */
   readonly boundaryCandidates: ReadonlyArray<readonly number[]>;
   /** Precomputed cos(lat) per row for zero-trig A* neighbor stepping */
@@ -105,6 +109,26 @@ const MARITIME_CHANNELS: ReadonlyArray<readonly [number, number, number, number]
   [128.8, 33.8, 130.5, 35.2], // Korea / Tsushima Strait
   [36.3, 45.0, 36.8, 45.5], // Kerch Strait
 ];
+
+/**
+ * Permanent road/rail crossings over straits that the 110m coastline draws far too wide to walk across.
+ * Land units treat these boxes as `countryId` soil, while ships keep sailing through the carved channel below.
+ */
+const LAND_BRIDGES: ReadonlyArray<{
+  readonly countryId: NationId;
+  readonly box: readonly [number, number, number, number];
+}> = [
+  { countryId: "TUR", box: [28.85, 41.05, 29.4, 41.25] }, // Bosporus bridges, Istanbul
+];
+
+function landBridgeCountryAt(pos: GeoPoint): NationId | null {
+  for (const { countryId, box } of LAND_BRIDGES) {
+    if (pos.lon >= box[0] && pos.lon <= box[2] && pos.lat >= box[1] && pos.lat <= box[3]) {
+      return countryId;
+    }
+  }
+  return null;
+}
 
 function buildNavGrid(): NavGridData {
   if (cachedGrid) return cachedGrid;
@@ -181,6 +205,18 @@ function buildNavGrid(): NavGridData {
     }
   }
 
+  // Bridge cells count as land for their owner on top of the carved channel
+  for (const { countryId, box } of LAND_BRIDGES) {
+    for (let r = latToRow(box[1]); r <= latToRow(box[3]); r++) {
+      for (let col = lonToCol(box[0]); col <= lonToCol(box[2]); col++) {
+        const id = cellIdx(col, r);
+        if (ownerIdx[id] !== -1 || !landBridgeCountryAt(cellCenter(col, r))) continue;
+        ownerIdx[id] = WORLD_COUNTRIES.findIndex((c) => c.id === countryId);
+        landPassable[id] = 1;
+      }
+    }
+  }
+
   // Detect coastal nations & mark boundary cells where borders or coastlines pass
   const isBoundaryCell = new Uint8Array(total);
   const candidateSets: Array<number[] | null> = new Array(total).fill(null);
@@ -193,6 +229,12 @@ function buildNavGrid(): NavGridData {
     } else if (!arr.includes(ci)) {
       arr.push(ci);
     }
+  };
+  const borderLinesByCell = new Map<number, number[]>();
+  const addBorderLine = (id: number, lon0: number, lat0: number, lon1: number, lat1: number): void => {
+    const lines = borderLinesByCell.get(id);
+    if (lines) lines.push(lon0, lat0, lon1, lat1);
+    else borderLinesByCell.set(id, [lon0, lat0, lon1, lat1]);
   };
 
   // Walk every polygon edge of all 176 countries once on startup (~2ms) so any cell touched by
@@ -220,9 +262,24 @@ function buildNavGrid(): NavGridData {
             const rowOff = r * COLS;
             for (let col = cMin; col <= cMax; col++) {
               addCandidate(rowOff + col, ci);
+              addBorderLine(rowOff + col, lon0, lat0, lon1, lat1);
             }
           }
         }
+      }
+    }
+  }
+
+  for (const { box } of LAND_BRIDGES) {
+    const [w, south, e, north] = box;
+    for (let r = latToRow(south); r <= latToRow(north); r++) {
+      for (let col = lonToCol(w); col <= lonToCol(e); col++) {
+        const id = cellIdx(col, r);
+        isBoundaryCell[id] = 1;
+        addBorderLine(id, w, south, e, south);
+        addBorderLine(id, w, north, e, north);
+        addBorderLine(id, w, south, w, north);
+        addBorderLine(id, e, south, e, north);
       }
     }
   }
@@ -274,74 +331,14 @@ function buildNavGrid(): NavGridData {
     );
   }
 
-  // Precompute connected ocean basins (separating Global Ocean from enclosed Caspian Sea / Great Lakes)
-  // and connected landmasses (separating Afro-Eurasia, Americas, Great Britain, Taiwan, Japan, etc.) in O(total).
-  const oceanBasinId = new Int16Array(total).fill(-1);
-  const landmassId = new Int16Array(total).fill(-1);
-  const bfsQueue = new Int32Array(total);
-
-  let nextOceanBasin = 0;
-  for (let start = 0; start < total; start++) {
-    if (oceanPassable[start] !== 1 || oceanBasinId[start] !== -1) continue;
-    const bid = nextOceanBasin++;
-    let head = 0;
-    let tail = 0;
-    oceanBasinId[start] = bid;
-    bfsQueue[tail++] = start;
-    while (head < tail) {
-      const cur = bfsQueue[head++];
-      const r = Math.floor(cur / COLS);
-      const c = cur - r * COLS;
+  const isNearBoundary = new Uint8Array(total);
+  for (let r = 0; r < ROWS; r++) {
+    for (let col = 0; col < COLS; col++) {
+      if (isBoundaryCell[r * COLS + col] === 0) continue;
       for (let dr = -1; dr <= 1; dr++) {
         const nr = r + dr;
         if (nr < 0 || nr >= ROWS) continue;
-        for (let dc = -1; dc <= 1; dc++) {
-          if (dr === 0 && dc === 0) continue;
-          const nc = wrapCol(c + dc);
-          if (dr !== 0 && dc !== 0) {
-            if (oceanPassable[r * COLS + nc] !== 1 || oceanPassable[nr * COLS + c] !== 1) {
-              continue;
-            }
-          }
-          const nid = nr * COLS + nc;
-          if (oceanPassable[nid] === 1 && oceanBasinId[nid] === -1) {
-            oceanBasinId[nid] = bid;
-            bfsQueue[tail++] = nid;
-          }
-        }
-      }
-    }
-  }
-
-  let nextLandmass = 0;
-  for (let start = 0; start < total; start++) {
-    if (landPassable[start] !== 1 || landmassId[start] !== -1) continue;
-    const lid = nextLandmass++;
-    let head = 0;
-    let tail = 0;
-    landmassId[start] = lid;
-    bfsQueue[tail++] = start;
-    while (head < tail) {
-      const cur = bfsQueue[head++];
-      const r = Math.floor(cur / COLS);
-      const c = cur - r * COLS;
-      for (let dr = -1; dr <= 1; dr++) {
-        const nr = r + dr;
-        if (nr < 0 || nr >= ROWS) continue;
-        for (let dc = -1; dc <= 1; dc++) {
-          if (dr === 0 && dc === 0) continue;
-          const nc = wrapCol(c + dc);
-          if (dr !== 0 && dc !== 0) {
-            if (landPassable[r * COLS + nc] !== 1 || landPassable[nr * COLS + c] !== 1) {
-              continue;
-            }
-          }
-          const nid = nr * COLS + nc;
-          if (landPassable[nid] === 1 && landmassId[nid] === -1) {
-            landmassId[nid] = lid;
-            bfsQueue[tail++] = nid;
-          }
-        }
+        for (let dc = -1; dc <= 1; dc++) isNearBoundary[cellIdx(col + dc, nr)] = 1;
       }
     }
   }
@@ -391,15 +388,249 @@ function buildNavGrid(): NavGridData {
     ownerIdx,
     oceanPassable,
     landPassable,
-    oceanBasinId,
-    landmassId,
+    oceanBasinId: new Int16Array(total).fill(-1),
+    landmassId: new Int16Array(total).fill(-1),
     countryAnchorPoint,
     isBoundaryCell,
+    isNearBoundary,
+    borderLinesByCell,
     boundaryCandidates,
     cosLatByRow,
     coastalNations: coastal,
   };
-  return cachedGrid;
+
+  // Label connected ocean basins (World Ocean vs. enclosed Caspian / Great Lakes) and landmasses (continents &
+  // islands). Two cells only join when a unit can really travel between them, so an "in reach" answer here is
+  // never contradicted by the exact coastline check that moves the units.
+  const grid = cachedGrid;
+  labelConnectedRegions(grid.oceanPassable, grid.oceanBasinId, (c, r, nc, nr) =>
+    isWaterEdgeOpen(grid, c, r, nc, nr),
+  );
+  labelConnectedRegions(
+    grid.landPassable,
+    grid.landmassId,
+    (c, r, nc, nr) => getLandEdgeKind(grid, c, r, nc, nr) !== EDGE_BLOCKED,
+  );
+  return grid;
+}
+
+/**
+ * Flood-fills region IDs. Four neighbors are enough: `runGridAStar` only allows a diagonal step when
+ * all of the orthogonal steps around it are open too.
+ */
+function labelConnectedRegions(
+  passable: Uint8Array,
+  out: Int16Array,
+  isEdgeOpen: (c: number, r: number, nc: number, nr: number) => boolean,
+): void {
+  const queue = new Int32Array(TOTAL_CELLS);
+  let nextId = 0;
+  for (let start = 0; start < TOTAL_CELLS; start++) {
+    if (passable[start] !== 1 || out[start] !== -1) continue;
+    const regionId = nextId++;
+    let head = 0;
+    let tail = 0;
+    out[start] = regionId;
+    queue[tail++] = start;
+    while (head < tail) {
+      const cur = queue[head++];
+      const r = Math.floor(cur / COLS);
+      const c = cur - r * COLS;
+      for (let k = 0; k < 4; k++) {
+        const nr = r + (k === 0 ? 1 : k === 1 ? -1 : 0);
+        if (nr < 0 || nr >= ROWS) continue;
+        const nc = wrapCol(c + (k === 2 ? 1 : k === 3 ? -1 : 0));
+        const nid = nr * COLS + nc;
+        if (passable[nid] !== 1 || out[nid] !== -1 || !isEdgeOpen(c, r, nc, nr)) continue;
+        out[nid] = regionId;
+        queue[tail++] = nid;
+      }
+    }
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Cell-to-cell walkability. The grid is coarse (0.5 deg) but units are moved against the exact coastline, so a
+// step between two passable cells is only legal when the straight line between their waypoints really is clear.
+// ----------------------------------------------------------------------------
+const EDGE_UNKNOWN = 0;
+const EDGE_OPEN = 1;
+const EDGE_BLOCKED = 2;
+/** All land, but clips the corner of a country that owns neither cell: needs a live border permission check. */
+const EDGE_VIA_THIRD_COUNTRY = 3;
+const waterEdgeCache = new Uint8Array(TOTAL_CELLS * 4);
+const landEdgeCache = new Uint8Array(TOTAL_CELLS * 4);
+const landNodeCache = new Map<number, GeoPoint>();
+
+/** Direction-independent cache slot for the edge between two neighboring cells. */
+function edgeSlot(c: number, r: number, nc: number, nr: number): number {
+  if (nr < r || (nr === r && wrapCol(c + 1) !== nc)) {
+    return edgeSlot(nc, nr, c, r);
+  }
+  const dir = nr === r ? 0 : nc === c ? 1 : nc === wrapCol(c + 1) ? 2 : 3;
+  return cellIdx(c, r) * 4 + dir;
+}
+
+const crossingScratch: number[] = [];
+
+/**
+ * Visits the short hop `a` -> `b` once per stretch of unchanging terrain: it is split wherever it crosses a
+ * coastline, a border or a cell edge, so a cape or inlet is never stepped over however thin it is.
+ */
+function visitTerrainStretches(
+  grid: NavGridData,
+  a: GeoPoint,
+  b: GeoPoint,
+  visit: (p: GeoPoint) => boolean,
+): boolean {
+  const dLon = normalizeLon(b.lon - a.lon);
+  const dLat = b.lat - a.lat;
+  const cuts = crossingScratch;
+  cuts.length = 0;
+  cuts.push(0, 1);
+
+  const x0 = (Math.min(a.lon, a.lon + dLon) + 180) / GRID_STEP_DEG;
+  const x1 = (Math.max(a.lon, a.lon + dLon) + 180) / GRID_STEP_DEG;
+  const y0 = (Math.min(a.lat, b.lat) - MIN_LAT) / GRID_STEP_DEG;
+  const y1 = (Math.max(a.lat, b.lat) - MIN_LAT) / GRID_STEP_DEG;
+  for (let gx = Math.ceil(x0); gx <= x1; gx++) {
+    if (dLon !== 0) cuts.push((gx * GRID_STEP_DEG - 180 - a.lon) / dLon);
+  }
+  for (let gy = Math.ceil(y0); gy <= y1; gy++) {
+    if (dLat !== 0) cuts.push((gy * GRID_STEP_DEG + MIN_LAT - a.lat) / dLat);
+  }
+  for (let r = Math.max(0, Math.floor(y0)); r <= Math.min(ROWS - 1, Math.floor(y1)); r++) {
+    for (let c = Math.floor(x0); c <= Math.floor(x1); c++) {
+      const lines = grid.borderLinesByCell.get(cellIdx(c, r));
+      if (!lines) continue;
+      for (let i = 0; i < lines.length; i += 4) {
+        const px = normalizeLon(lines[i] - a.lon);
+        const py = lines[i + 1] - a.lat;
+        const ex = lines[i + 2] - lines[i];
+        const ey = lines[i + 3] - lines[i + 1];
+        const det = dLon * ey - dLat * ex;
+        if (det === 0) continue;
+        const t = (px * ey - py * ex) / det;
+        const u = (px * dLat - py * dLon) / det;
+        if (t > 0 && t < 1 && u >= 0 && u <= 1) cuts.push(t);
+      }
+    }
+  }
+
+  // Copied out first: `visit` may call back into this function
+  const sorted = Float64Array.from(cuts).sort();
+  for (let i = 1; i < sorted.length; i++) {
+    if (sorted[i] - sorted[i - 1] < 1e-3) continue;
+    const t = (sorted[i] + sorted[i - 1]) / 2;
+    if (!visit({ lon: normalizeLon(a.lon + dLon * t), lat: a.lat + dLat * t })) return false;
+  }
+  return true;
+}
+
+function isWaterEdgeOpen(grid: NavGridData, c: number, r: number, nc: number, nr: number): boolean {
+  const slot = edgeSlot(c, r, nc, nr);
+  let kind = waterEdgeCache[slot];
+  if (kind === EDGE_UNKNOWN) {
+    const touchesCoast =
+      grid.isBoundaryCell[cellIdx(c, r)] === 1 ||
+      grid.isBoundaryCell[cellIdx(nc, nr)] === 1 ||
+      grid.isBoundaryCell[cellIdx(c, nr)] === 1 ||
+      grid.isBoundaryCell[cellIdx(nc, r)] === 1;
+    kind =
+      !touchesCoast || visitTerrainStretches(grid, cellCenter(c, r), cellCenter(nc, nr), isNavigableWaterPoint)
+        ? EDGE_OPEN
+        : EDGE_BLOCKED;
+    waterEdgeCache[slot] = kind;
+  }
+  return kind === EDGE_OPEN;
+}
+
+/** Waypoint that stands for a land cell: a point on the owner's own soil, pulled away from the sea. */
+function getLandNode(grid: NavGridData, col: number, row: number): GeoPoint {
+  const id = cellIdx(col, row);
+  const center = cellCenter(col, row);
+  if (grid.isBoundaryCell[id] === 0) return center;
+  const cached = landNodeCache.get(id);
+  if (cached) return cached;
+
+  const ownerId = grid.ownerIdx[id] >= 0 ? WORLD_COUNTRIES[grid.ownerIdx[id]].id : null;
+  const onOwnSoil = (p: GeoPoint): boolean => getCountryAtPoint(p) === ownerId;
+  let node = safePermittedCellPoint(grid, col, row, onOwnSoil);
+  if (!onOwnSoil(node) && grid.ownerIdx[id] >= 0) node = grid.countryAnchorPoint[grid.ownerIdx[id]];
+  landNodeCache.set(id, node);
+  return node;
+}
+
+function getLandEdgeKind(grid: NavGridData, c: number, r: number, nc: number, nr: number): number {
+  const slot = edgeSlot(c, r, nc, nr);
+  let kind = landEdgeCache[slot];
+  if (kind === EDGE_UNKNOWN) {
+    const idA = cellIdx(c, r);
+    const idB = cellIdx(nc, nr);
+    if (
+      grid.isBoundaryCell[idA] === 0 &&
+      grid.isBoundaryCell[idB] === 0 &&
+      grid.isBoundaryCell[cellIdx(c, nr)] === 0 &&
+      grid.isBoundaryCell[cellIdx(nc, r)] === 0
+    ) {
+      kind = EDGE_OPEN;
+    } else {
+      const ownerA = grid.ownerIdx[idA] >= 0 ? WORLD_COUNTRIES[grid.ownerIdx[idA]].id : null;
+      const ownerB = grid.ownerIdx[idB] >= 0 ? WORLD_COUNTRIES[grid.ownerIdx[idB]].id : null;
+      kind = EDGE_OPEN;
+      visitTerrainStretches(grid, getLandNode(grid, c, r), getLandNode(grid, nc, nr), (p) => {
+        const cid = getCountryAtPoint(p);
+        if (!cid) {
+          kind = EDGE_BLOCKED;
+          return false;
+        }
+        if (cid !== ownerA && cid !== ownerB) kind = EDGE_VIA_THIRD_COUNTRY;
+        return true;
+      });
+    }
+    landEdgeCache[slot] = kind;
+  }
+  return kind;
+}
+
+/**
+ * Picks the grid cell a free-standing point joins the grid at: the closest passable cell whose waypoint can be
+ * reached from `pt` in a straight line. A point can sit on the far side of a cape or inlet from its own cell's
+ * waypoint, so the containing cell is only the first candidate.
+ */
+function findGridEntry(
+  pt: GeoPoint,
+  isPassable: (col: number, row: number) => boolean,
+  nodeAt: (col: number, row: number) => GeoPoint,
+  isLegClear: (node: GeoPoint) => boolean,
+): { col: number; row: number } | null {
+  const c0 = lonToCol(pt.lon);
+  const r0 = latToRow(pt.lat);
+  for (let ring = 0; ring <= 3; ring++) {
+    let best: { col: number; row: number } | null = null;
+    let bestDist = Infinity;
+    for (let dr = -ring; dr <= ring; dr++) {
+      const row = r0 + dr;
+      if (row < 0 || row >= ROWS) continue;
+      for (let dc = -ring; dc <= ring; dc++) {
+        if (Math.max(Math.abs(dr), Math.abs(dc)) !== ring) continue;
+        const col = wrapCol(c0 + dc);
+        if (!isPassable(col, row)) continue;
+        const node = nodeAt(col, row);
+        const d = haversineKm(pt, node);
+        if (d < bestDist && isLegClear(node)) {
+          bestDist = d;
+          best = { col, row };
+        }
+      }
+    }
+    if (best) return best;
+  }
+  return null;
+}
+
+function dropRepeatedPoints(points: GeoPoint[]): GeoPoint[] {
+  return points.filter((p, i) => i === 0 || p.lon !== points[i - 1].lon || p.lat !== points[i - 1].lat);
 }
 
 export function getOceanBasinAt(pt: GeoPoint): number {
@@ -413,7 +644,10 @@ export function isNavigableWaterPoint(pt: GeoPoint): boolean {
   const grid = buildNavGrid();
   if (pt.lat >= MIN_LAT && pt.lat < MAX_LAT) {
     const id = cellIdx(lonToCol(pt.lon), latToRow(pt.lat));
-    if (grid.ownerIdx[id] !== -1 && grid.oceanPassable[id] === 1) {
+    if (
+      grid.oceanPassable[id] === 1 &&
+      (grid.ownerIdx[id] !== -1 || landBridgeCountryAt(pt) !== null)
+    ) {
       return true;
     }
   }
@@ -444,7 +678,7 @@ export function isPointOnLand(pos: GeoPoint): boolean {
         return true;
       }
     }
-    return false;
+    return landBridgeCountryAt(pos) !== null;
   }
 
   for (const c of WORLD_COUNTRIES) {
@@ -476,7 +710,7 @@ export function getCountryAtPoint(pos: GeoPoint): NationId | null {
         return WORLD_COUNTRIES[ci].id;
       }
     }
-    return null;
+    return landBridgeCountryAt(pos);
   }
 
   for (const c of WORLD_COUNTRIES) {
@@ -897,7 +1131,10 @@ function gridHeuristic(c1: number, r1: number, c2: number, r2: number): number {
   return Math.hypot(dc * Math.max(0.25, cosLat), dr);
 }
 
-/** Verifies every sampled point along great-circle segment A->B passes `predicate` (configurable stepKm). */
+/**
+ * Verifies that all of great-circle segment A->B passes `predicate`: every `stepKm` in the open, and on every
+ * single stretch of terrain near coasts and borders.
+ */
 function segmentClear(
   a: GeoPoint,
   b: GeoPoint,
@@ -908,15 +1145,57 @@ function segmentClear(
 ): boolean {
   const distKm = haversineKm(a, b);
   if (distKm > maxChordKm) return false; // Cap segment chord length so paths hug coastlines & borders smoothly
-  const steps = Math.max(3, Math.ceil(distKm / stepKm));
+  const grid = buildNavGrid();
   let prevPt = a;
-  for (let i = 1; i <= steps; i++) {
-    const pt = i === steps ? b : slerpGeo(a, b, i / steps);
-    if (i < steps && !predicate(pt)) return false;
-    if (canTransition && !canTransition(prevPt, pt)) return false;
+  const visit = (pt: GeoPoint): boolean => {
+    if (!predicate(pt) || (canTransition && !canTransition(prevPt, pt))) return false;
     prevPt = pt;
+    return true;
+  };
+  const isNear = (p: GeoPoint): boolean => grid.isNearBoundary[cellIdx(lonToCol(p.lon), latToRow(p.lat))] === 1;
+
+  const hops = Math.max(1, Math.ceil(distKm / stepKm));
+  let hopStart = a;
+  for (let i = 1; i <= hops; i++) {
+    const hopEnd = i === hops ? b : slerpGeo(a, b, i / hops);
+    if ((isNear(hopStart) || isNear(hopEnd)) && !visitTerrainStretches(grid, hopStart, hopEnd, visit)) {
+      return false;
+    }
+    if (i < hops ? !visit(hopEnd) : canTransition && !canTransition(prevPt, b)) return false;
+    hopStart = hopEnd;
   }
   return true;
+}
+
+/** True when a ship or embarked unit can sail straight from `a` to `b`. */
+export function isWaterSegmentClear(a: GeoPoint, b: GeoPoint, maxChordKm = 720): boolean {
+  return segmentClear(a, b, isNavigableWaterPoint, 12, maxChordKm);
+}
+
+/** True when `actorId`'s land units can drive straight from `a` to `b` on permitted soil. */
+export function isLandSegmentClear(
+  state: GameState,
+  actorId: NationId,
+  a: GeoPoint,
+  b: GeoPoint,
+  maxChordKm = 560,
+): boolean {
+  return segmentClear(
+    a,
+    b,
+    (p) => {
+      const cid = getCountryAtPoint(p);
+      return cid !== null && canLandUnitEnterPoint(state, actorId, p, cid);
+    },
+    7,
+    maxChordKm,
+    (prevPt, nextPt) => {
+      const fromOwner = getEffectiveLandOwnerAtPoint(state, prevPt);
+      const toOwner = getEffectiveLandOwnerAtPoint(state, nextPt);
+      if (!fromOwner || !toOwner || fromOwner === toOwner) return true;
+      return canCrossLandTransition(state, actorId, fromOwner, toOwner, nextPt);
+    },
+  );
 }
 
 /** Checks if a direct segment passes right through any stationary friendly unit's core footprint. */
@@ -1303,8 +1582,19 @@ export function computeLandPath(
   const goalSnap = snapToNearestPermittedLand(state, actorId, to, 4);
   if (!startSnap || !goalSnap) return [];
 
-  const startCellId = cellIdx(startSnap.col, startSnap.row);
-  const goalCellId = cellIdx(goalSnap.col, goalSnap.row);
+  const isPermittedCell = (c: number, r: number): boolean => isLandCellPermitted(grid, state, actorId, c, r);
+  const nodeAt = (c: number, r: number): GeoPoint => getLandNode(grid, c, r);
+  const startCell =
+    findGridEntry(startSnap.point, isPermittedCell, nodeAt, (node) =>
+      isLandSegmentClear(state, actorId, startSnap.point, node),
+    ) ?? startSnap;
+  const goalCell =
+    findGridEntry(goalSnap.point, isPermittedCell, nodeAt, (node) =>
+      isLandSegmentClear(state, actorId, node, goalSnap.point),
+    ) ?? goalSnap;
+
+  const startCellId = cellIdx(startCell.col, startCell.row);
+  const goalCellId = cellIdx(goalCell.col, goalCell.row);
 
   // O(1) landmass disconnect short-circuit: never run A* across oceans/seas (e.g. China -> Taiwan, USA -> Eurasia)!
   if (
@@ -1390,32 +1680,82 @@ export function computeLandPath(
     return canCrossLandTransition(state, actorId, fromOwner, toOwner, cellCenter(wrapCol(tc), tr));
   };
 
-  const cells = runGridAStar(
-    grid,
-    startSnap.col,
-    startSnap.row,
-    goalSnap.col,
-    goalSnap.row,
-    checkCell,
-    true,
-    28000,
-    (nid) => {
-      // Gentle border/coast inset penalty (+0.42) keeps paths off jagged border edges + stationary friendly avoidance!
-      const borderPen = grid.isBoundaryCell[nid] === 1 ? 0.42 : 0;
-      return borderPen + (crowdCost.cellCost.get(nid) ?? 0);
-    },
-    1.0,
-    checkCellStep,
-  );
-  if (!cells) return [];
+  // Terrain between cells is known up front. Borders move with the war, so legs that touch occupied, contested or
+  // third-party soil are checked against the live rules afterwards, and the search reruns around any that fail.
+  const closedEdges = new Set<number>();
+  const canStep = (fc: number, fr: number, tc: number, tr: number): boolean =>
+    getLandEdgeKind(grid, fc, fr, tc, tr) !== EDGE_BLOCKED &&
+    !closedEdges.has(edgeSlot(fc, fr, tc, tr)) &&
+    checkCellStep(fc, fr, tc, tr);
 
-  const raw: GeoPoint[] = [
+  const hasUniformRules = new Map<number, boolean>();
+  const isUniformCountry = (ownerIdx: number): boolean => {
+    let uniform = hasUniformRules.get(ownerIdx);
+    if (uniform === undefined) {
+      const cid = ownerIdx >= 0 ? WORLD_COUNTRIES[ownerIdx].id : null;
+      uniform =
+        cid !== null &&
+        !state.occupationGrids[cid] &&
+        state.nations[cid]?.alive !== false &&
+        !areInHostilities(state, actorId, cid);
+      hasUniformRules.set(ownerIdx, uniform);
+    }
+    return uniform;
+  };
+  const findIllegalLeg = (cells: ReadonlyArray<readonly [number, number]>): number => {
+    for (let i = 1; i < cells.length; i++) {
+      const [ac, ar] = cells[i - 1];
+      const [bc, br] = cells[i];
+      if (
+        getLandEdgeKind(grid, ac, ar, bc, br) === EDGE_OPEN &&
+        isUniformCountry(grid.ownerIdx[cellIdx(ac, ar)]) &&
+        isUniformCountry(grid.ownerIdx[cellIdx(bc, br)])
+      ) {
+        continue;
+      }
+      if (!segmentClear(nodeAt(ac, ar), nodeAt(bc, br), isValidLandPoint, 7, 560, checkPointTransition)) {
+        return i;
+      }
+    }
+    return -1;
+  };
+
+  let route: Array<[number, number]> | null = null;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const cells = runGridAStar(
+      grid,
+      startCell.col,
+      startCell.row,
+      goalCell.col,
+      goalCell.row,
+      checkCell,
+      true,
+      28000,
+      (nid) => {
+        // Gentle border/coast inset penalty (+0.42) keeps paths off jagged border edges + stationary friendly avoidance!
+        const borderPen = grid.isBoundaryCell[nid] === 1 ? 0.42 : 0;
+        return borderPen + (crowdCost.cellCost.get(nid) ?? 0);
+      },
+      1.0,
+      canStep,
+    );
+    if (!cells) break;
+    route = startCellId === goalCellId ? cells : [[startCell.col, startCell.row], ...cells];
+    const badLeg = findIllegalLeg(route);
+    if (badLeg < 0) break;
+    closedEdges.add(edgeSlot(...route[badLeg - 1], ...route[badLeg]));
+  }
+  if (!route) return [];
+
+  const raw = dropRepeatedPoints([
     from,
-    ...cells.map(([c, r]) => safePermittedCellPoint(grid, c, r, isValidLandPoint)),
-  ];
-  raw[raw.length - 1] = isValidLandPoint(goalSnap.point)
-    ? goalSnap.point
-    : safePermittedCellPoint(grid, goalSnap.col, goalSnap.row, isValidLandPoint);
+    // Off its own ground (a city drawn just offshore, a border that moved): step back onto it first
+    ...(isValidLandPoint(from) ? [] : [startSnap.point]),
+    ...route.map(([c, r]) => nodeAt(c, r)),
+    isValidLandPoint(goalSnap.point)
+      ? goalSnap.point
+      : safePermittedCellPoint(grid, goalSnap.col, goalSnap.row, isValidLandPoint),
+  ]);
 
   const smoothed = stringPullPath(
     raw,
@@ -1450,21 +1790,27 @@ export function computeOceanPath(
   const oceanStart = snapToNearestOcean(from, 16);
   if (!oceanStart) return [];
 
-  const sCol = lonToCol(oceanStart.lon);
-  const sRow = latToRow(oceanStart.lat);
-  const startCellId = cellIdx(sCol, sRow);
+  const startCell = findGridEntry(
+    oceanStart,
+    (c, r) => isTrueOceanCell(grid, c, r),
+    cellCenter,
+    (node) => isWaterSegmentClear(oceanStart, node),
+  );
+  if (!startCell) return [];
+  const startCellId = cellIdx(startCell.col, startCell.row);
   const startBasin = grid.oceanBasinId[startCellId];
 
   const oceanGoal = snapToNearestOcean(to, 12, startBasin);
   if (!oceanGoal) return [];
 
-  const gCol = lonToCol(oceanGoal.lon);
-  const gRow = latToRow(oceanGoal.lat);
-  const goalCellId = cellIdx(gCol, gRow);
-
-  if (startBasin >= 0 && grid.oceanBasinId[goalCellId] !== startBasin) {
-    return [];
-  }
+  const goalCell = findGridEntry(
+    oceanGoal,
+    (c, r) => isTrueOceanCell(grid, c, r) && grid.oceanBasinId[cellIdx(c, r)] === startBasin,
+    cellCenter,
+    (node) => isWaterSegmentClear(node, oceanGoal),
+  );
+  if (!goalCell) return [];
+  const goalCellId = cellIdx(goalCell.col, goalCell.row);
 
   const isValidWaterPoint = (p: GeoPoint): boolean => isNavigableWaterPoint(p);
 
@@ -1477,36 +1823,41 @@ export function computeOceanPath(
 
   if (
     !segmentCrossesFriendlyCrowd(oceanStart, oceanGoal, crowdCost, startCellId, goalCellId) &&
-    segmentClear(oceanStart, oceanGoal, isValidWaterPoint, 14, 720)
+    segmentClear(oceanStart, oceanGoal, isValidWaterPoint, 12, 720)
   ) {
     return needsStartLeadIn ? [oceanStart, oceanGoal] : [oceanGoal];
   }
 
   const cells = runGridAStar(
     grid,
-    sCol,
-    sRow,
-    gCol,
-    gRow,
+    startCell.col,
+    startCell.row,
+    goalCell.col,
+    goalCell.row,
     (c, r) => isTrueOceanCell(grid, c, r),
     true,
     45000,
     crowdCost.cellCost.size > 0 ? (nid) => crowdCost.cellCost.get(nid) ?? 0 : undefined,
     1.22,
+    (c, r, nc, nr) => isWaterEdgeOpen(grid, c, r, nc, nr),
   );
   if (!cells) return [];
 
-  const raw: GeoPoint[] = [oceanStart, ...cells.map(([c, r]) => cellCenter(c, r))];
-  raw[raw.length - 1] = oceanGoal;
+  const raw = dropRepeatedPoints([
+    oceanStart,
+    cellCenter(startCell.col, startCell.row),
+    ...cells.map(([c, r]) => cellCenter(c, r)),
+    oceanGoal,
+  ]);
 
-  // Use 16 km sampling & 8-cell lookahead on 55 km ocean cells so trans-oceanic paths smooth in < 0.8ms!
+  // Use 12 km open-water sampling & 8-cell lookahead on 55 km ocean cells so trans-oceanic paths smooth in < 0.8ms!
   const smoothed = stringPullPath(
     raw,
     isValidWaterPoint,
     crowdCost,
     startCellId,
     goalCellId,
-    16,
+    12,
     8,
     680,
   );
@@ -1561,6 +1912,11 @@ function findNearestPermittedCoastPair(
         if (refLandmass >= 0 && grid.landmassId[id] !== refLandmass) continue;
         if (!isLandCellPermitted(grid, state, actorId, c, r)) continue;
 
+        const landPt = safePermittedCellPoint(grid, c, r, isValidLandPoint);
+        if (!isValidLandPoint(landPt)) continue;
+        // Boarding and landing both cross this leg, so every point must be permitted soil or open water
+        const isShoreLegPoint = (p: GeoPoint): boolean => isNavigableWaterPoint(p) || isValidLandPoint(p);
+
         let adjSeaPt: GeoPoint | null = null;
         let adjBasin = -1;
         for (let sdr = -1; sdr <= 1 && !adjSeaPt; sdr++) {
@@ -1574,7 +1930,12 @@ function findNearestPermittedCoastPair(
             const b = grid.oceanBasinId[sid];
             if (requiredBasin >= 0 && b !== requiredBasin) continue;
             const candSea = cellCenter(sc, sr);
-            if (isNavigableWaterPoint(candSea)) {
+            // A carved channel cell can be dry land: units only board or land at a point that really is at sea
+            if (
+              !isPointOnLand(candSea) &&
+              isNavigableWaterPoint(candSea) &&
+              segmentClear(landPt, candSea, isShoreLegPoint, 7)
+            ) {
               adjSeaPt = candSea;
               adjBasin = b;
               break;
@@ -1582,9 +1943,6 @@ function findNearestPermittedCoastPair(
           }
         }
         if (!adjSeaPt) continue;
-
-        const landPt = safePermittedCellPoint(grid, c, r, isValidLandPoint);
-        if (!isValidLandPoint(landPt)) continue;
 
         const d = haversineKm(refPt, landPt);
         if (d < bestDist) {
@@ -1637,7 +1995,11 @@ export function computeAmphibiousPath(
   if (!goalSnap) return [];
 
   // Case A: Unit is ALREADY embarked at sea (mid-voyage redirection!)
-  if (isNavigableWaterPoint(from) && !getCountryAtPoint(from)) {
+  const fromCountry = getCountryAtPoint(from);
+  if (
+    isNavigableWaterPoint(from) &&
+    (!fromCountry || !canLandUnitEnterPoint(state, actorId, from, fromCountry))
+  ) {
     const curOcean = snapToNearestOcean(from, 4);
     if (!curOcean) return [];
     const curBasin = getOceanBasinAt(curOcean);
@@ -1730,7 +2092,10 @@ export function computeAmphibiousPath(
   }
 
   let legToPort: GeoPoint[] = [];
-  if (haversineKm(from, chosenEmbark.landPt) > 18) {
+  if (
+    haversineKm(from, chosenEmbark.landPt) > 18 ||
+    !isLandSegmentClear(state, actorId, from, chosenEmbark.landPt)
+  ) {
     legToPort = computeLandPath(state, actorId, from, chosenEmbark.landPt, excludeUnitIds);
     if (legToPort.length === 0) return [];
   } else {

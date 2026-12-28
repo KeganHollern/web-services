@@ -53,7 +53,69 @@ export interface WorldChokepointSeed {
 }
 
 export const WORLD_COUNTRIES = worldRaw.countries as unknown as readonly WorldCountryGeometry[];
-export const WORLD_CITIES = worldRaw.cities as unknown as readonly WorldCitySeed[];
+
+/** Cities the raw map leaves out, each carved out of the capital so country totals stay the same. */
+const SPLIT_CITIES: readonly WorldCitySeed[] = [
+  {
+    // Russia's rail hub and headquarters for the southern front. `vp` sets how many units a city can supply.
+    id: "RUS_6",
+    countryId: "RUS",
+    name: "Rostov-on-Don",
+    lon: 39.72,
+    lat: 47.24,
+    isCapital: false,
+    vp: 15,
+    popM: 1.14,
+    baseGdpB: 109,
+    resources: { ENG: 4.88, MIN: 3.6, CHIP: 0.53 },
+  },
+  {
+    id: "UKR_3",
+    countryId: "UKR",
+    name: "Donetsk",
+    lon: 37.8,
+    lat: 48.0,
+    isCapital: false,
+    vp: 8,
+    popM: 0.9,
+    baseGdpB: 6,
+    resources: { ENG: 0.4, MIN: 0, CHIP: 0 },
+  },
+  {
+    id: "UKR_4",
+    countryId: "UKR",
+    name: "Sevastopol",
+    lon: 33.6,
+    lat: 44.62,
+    isCapital: false,
+    vp: 8,
+    popM: 0.5,
+    baseGdpB: 5,
+    resources: { ENG: 0.3, MIN: 0, CHIP: 0 },
+  },
+];
+
+function splitFromCapital(city: WorldCitySeed): WorldCitySeed {
+  const parts = SPLIT_CITIES.filter((part) => city.isCapital && part.countryId === city.countryId);
+  if (parts.length === 0) return city;
+  const minus = (value: number, pick: (part: WorldCitySeed) => number): number =>
+    Math.round((value - parts.reduce((sum, part) => sum + pick(part), 0)) * 100) / 100;
+  return {
+    ...city,
+    popM: minus(city.popM, (p) => p.popM),
+    baseGdpB: minus(city.baseGdpB, (p) => p.baseGdpB),
+    resources: {
+      ENG: minus(city.resources.ENG, (p) => p.resources.ENG),
+      MIN: minus(city.resources.MIN, (p) => p.resources.MIN),
+      CHIP: minus(city.resources.CHIP, (p) => p.resources.CHIP),
+    },
+  };
+}
+
+export const WORLD_CITIES: readonly WorldCitySeed[] = [
+  ...(worldRaw.cities as unknown as readonly WorldCitySeed[]).map(splitFromCapital),
+  ...SPLIT_CITIES,
+];
 export const WORLD_CHOKEPOINTS = worldRaw.chokepoints as unknown as readonly WorldChokepointSeed[];
 
 export const COUNTRY_GEOM_BY_ID: Readonly<Record<NationId, WorldCountryGeometry>> = Object.fromEntries(
@@ -691,7 +753,7 @@ export const NATION_OVERRIDES_2024: Readonly<Record<NationId, NationPresetOverri
     debtRatio: 0.21,
     protectedReserveRatio: 0.72,
     swiftSanctioned: true,
-    startingTechs: ["DRONES_T1", "HYPERSONICS_T1", "HYPERSONICS_T2", "CYBER_T1"],
+    startingTechs: ["DRONES_T1", "LOGISTICS_T1", "HYPERSONICS_T1", "HYPERSONICS_T2", "CYBER_T1"],
     briefing: "Locked in a high-intensity war economy in Ukraine under SWIFT sanctions, backed by vast energy exports and the world's largest nuclear triad. Exploit Western fractures.",
   },
   UKR: {

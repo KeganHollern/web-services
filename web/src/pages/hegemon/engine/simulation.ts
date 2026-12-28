@@ -15,6 +15,7 @@ import {
   WORLD_COUNTRIES,
 } from "../data/scenario-2024";
 import { generateAICommandsForTick } from "./ai";
+import { createCity } from "./cities";
 import { snapshotHostilitiesBorderBaseline } from "./conflict";
 import { executeDiploCommand, stepDailyDiplomacyAndOccupation } from "./diplomacy";
 import {
@@ -30,7 +31,9 @@ import {
 import { executeEventOrPoliticsCommand, stepEventsAndPoliticsDaily, triggerOpeningEvents } from "./events";
 import { seedInitialFrontline2024, stepFrontlinesAndSupply } from "./frontline";
 import { snapToNearestPermittedLand } from "./nav";
+import { createDeposits } from "./occupation";
 import { computeStateHash, createSeedState } from "./prng";
+import { signTradeDeal } from "./trade";
 import type {
   AIDoctrineArchetype,
   BilateralEdge,
@@ -56,7 +59,6 @@ import {
 export const START_DATE_UTC_MS = Date.UTC(2024, 10, 6, 12, 0, 0); // Nov 6, 2024 12:00 UTC
 export const HOURS_PER_TICK = 3;
 export const TICKS_PER_DAY = 8;
-const STORAGE_KEY = "lystic_hegemon_save_v1";
 
 function makeEdge(
   stance: DiploStance,
@@ -288,10 +290,6 @@ export function createInitialGameState(playerNationId: NationId = "USA", seed = 
 
   // Seed Eurasian / BRICS Strategic Partnerships
   setMutualStance(nations, "CHN", "RUS", "STRATEGIC_PARTNER", 66);
-  if (nations.CHN && nations.RUS) {
-    nations.CHN.relations.RUS.resourcePact = "ENG";
-    nations.RUS.relations.CHN.resourcePact = "ENG";
-  }
   setMutualStance(nations, "RUS", "BLR", "ALLY", 84);
   setMutualStance(nations, "RUS", "IRN", "STRATEGIC_PARTNER", 62);
   setMutualStance(nations, "RUS", "PRK", "ALLY", 70);
@@ -331,29 +329,7 @@ export function createInitialGameState(playerNationId: NationId = "USA", seed = 
   }
 
   // Populate Cities
-  for (const sc of WORLD_CITIES) {
-    cities[sc.id] = {
-      id: sc.id,
-      countryId: sc.countryId,
-      controllerId: sc.countryId,
-      name: sc.name,
-      pos: { lon: sc.lon, lat: sc.lat },
-      isCapital: sc.isCapital,
-      vp: sc.vp,
-      popM: sc.popM,
-      baseGdpB: sc.baseGdpB,
-      infraLevel: 1.0,
-      nodeHealth: 1.0,
-      supplyDamage: 0,
-      baseResources: { ...sc.resources },
-      siegeProgress: 0,
-      siegeWedgesMask: 0,
-      supplyCapacity: sc.isCapital ? 90 : sc.vp * 4.5,
-      supplyConnected: 1.0,
-      encircled: false,
-      nuclearFalloutTicks: 0,
-    };
-  }
+  for (const seed of WORLD_CITIES) cities[seed.id] = createCity(seed);
 
   // Populate 7 Maritime Chokepoints
   for (const cp of WORLD_CHOKEPOINTS) {
@@ -389,6 +365,7 @@ export function createInitialGameState(playerNationId: NationId = "USA", seed = 
 
     nations,
     cities,
+    deposits: createDeposits(),
     chokepoints,
     units: {},
     strikes: {},
@@ -438,6 +415,7 @@ export function createInitialGameState(playerNationId: NationId = "USA", seed = 
   }
 
   stepDailyEconomy(state);
+  signTradeDeal(state, "CHN", "RUS");
   stepFrontlinesAndSupply(state, HOURS_PER_TICK);
   state.stateHash = computeStateHash(
     state.tick,
@@ -577,7 +555,8 @@ export function stepSimulation(
       state.day += 1;
       stepDailyEconomy(state);
     } else if (dayPhase === 1 || dayPhase === 5) {
-      stepFrontlinesAndSupply(state, 0, true);
+      // Runs twice a day, so each pass covers half a day of supply
+      stepFrontlinesAndSupply(state, 0, true, (TICKS_PER_DAY / 2) * HOURS_PER_TICK);
     } else if (dayPhase === 2) {
       if (state.day > 0) stepDailyDiplomacyAndOccupation(state);
     } else if (dayPhase === 6) {
@@ -628,183 +607,4 @@ export function computeSidebarMacroPreview(
     projectedDailyMilIC: milOut.dailyMilIC,
     projectedDailyRD: milOut.dailyRD,
   };
-}
-
-const SLOTS_STORAGE_KEY = "lystic_hegemon_save_slots_v1";
-export const MAX_SAVE_SLOTS = 5;
-export const SAVE_SLOT_IDS = ["slot_1", "slot_2", "slot_3", "slot_4", "slot_5"] as const;
-export type SaveSlotId = (typeof SAVE_SLOT_IDS)[number];
-
-export interface SaveSlotMeta {
-  readonly slotId: SaveSlotId;
-  readonly name: string;
-  readonly nationId: NationId;
-  readonly nationName: string;
-  readonly nationColor: string;
-  readonly simDateStr: string;
-  readonly day: number;
-  readonly defcon: 1 | 2 | 3 | 4 | 5;
-  readonly savedAtUtcMs: number;
-}
-
-interface StoredSaveSlot extends SaveSlotMeta {
-  readonly state: GameState;
-}
-
-function hydrateLoadedState(parsed: GameState): GameState | null {
-  if (parsed?.version !== 1 || !parsed.nations || !parsed.cities) return null;
-  for (const nat of Object.values(parsed.nations)) {
-    if (!nat.regional) {
-      nat.regional = {
-        DRONES: 0,
-        PLANES: 0,
-        AIR_DEFENSE: 0,
-        SRBM: 0,
-        srbmAutoFire: true,
-      };
-    }
-    nat.warheadQueue ??= [];
-    nat.satellites ??= { ISR: 0, GPS: 0, SBIRS: 0 };
-    if (nat.nuclearWarheads > 0 && nat.defcon === undefined) {
-      nat.defcon = 4;
-    }
-  }
-  for (const cp of Object.values(parsed.chokepoints ?? {})) {
-    cp.disruptors ??= cp.blockadedBy ? [cp.blockadedBy] : [];
-  }
-  return parsed;
-}
-
-function formatSaveSimDate(state: GameState): string {
-  const ms = state.simTimestampUtcMs || state.startDateUtcMs + state.day * 86_400_000;
-  return new Date(ms).toISOString().slice(0, 10);
-}
-
-function readStoredSlotsMap(): Partial<Record<SaveSlotId, StoredSaveSlot>> {
-  try {
-    if (typeof localStorage === "undefined") return {};
-    const raw = localStorage.getItem(SLOTS_STORAGE_KEY);
-    const map: Partial<Record<SaveSlotId, StoredSaveSlot>> = raw
-      ? (JSON.parse(raw) as Partial<Record<SaveSlotId, StoredSaveSlot>>)
-      : {};
-    // Seamless migration of legacy single-key save into slot_1 if slot_1 is empty
-    if (!map.slot_1) {
-      const legacyRaw = localStorage.getItem(STORAGE_KEY);
-      if (legacyRaw) {
-        const parsed = hydrateLoadedState(JSON.parse(legacyRaw) as GameState);
-        if (parsed) {
-          const pNat = parsed.nations[parsed.playerNationId];
-          map.slot_1 = {
-            slotId: "slot_1",
-            name: `${pNat?.name ?? parsed.playerNationId} Campaign`,
-            nationId: parsed.playerNationId,
-            nationName: pNat?.name ?? parsed.playerNationId,
-            nationColor: pNat?.color ?? "#63b3a8",
-            simDateStr: formatSaveSimDate(parsed),
-            day: parsed.day,
-            defcon: parsed.defcon,
-            savedAtUtcMs: Date.now(),
-            state: parsed,
-          };
-        }
-      }
-    }
-    return map;
-  } catch {
-    return {};
-  }
-}
-
-export function listSaveSlots(): Array<SaveSlotMeta | null> {
-  const map = readStoredSlotsMap();
-  return SAVE_SLOT_IDS.map((id) => {
-    const rec = map[id];
-    if (!rec) return null;
-    return {
-      slotId: id,
-      name: rec.name,
-      nationId: rec.nationId,
-      nationName: rec.nationName,
-      nationColor: rec.nationColor,
-      simDateStr: rec.simDateStr,
-      day: rec.day,
-      defcon: rec.defcon,
-      savedAtUtcMs: rec.savedAtUtcMs,
-    };
-  });
-}
-
-export function saveGameToSlot(state: GameState, slotId: SaveSlotId, customName?: string): boolean {
-  try {
-    if (typeof localStorage === "undefined") return false;
-    const map = readStoredSlotsMap();
-    const pNat = state.nations[state.playerNationId];
-    const dateStr = formatSaveSimDate(state);
-    const trimmed = (customName ?? "").trim();
-    const finalName =
-      trimmed.length > 0
-        ? trimmed.slice(0, 44)
-        : `${pNat?.name ?? state.playerNationId} · ${dateStr}`;
-    map[slotId] = {
-      slotId,
-      name: finalName,
-      nationId: state.playerNationId,
-      nationName: pNat?.name ?? state.playerNationId,
-      nationColor: pNat?.color ?? "#63b3a8",
-      simDateStr: dateStr,
-      day: state.day,
-      defcon: state.defcon,
-      savedAtUtcMs: Date.now(),
-      state,
-    };
-    localStorage.setItem(SLOTS_STORAGE_KEY, JSON.stringify(map));
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export function loadGameFromSlot(slotId: SaveSlotId): GameState | null {
-  try {
-    const map = readStoredSlotsMap();
-    const rec = map[slotId];
-    if (!rec?.state) return null;
-    return hydrateLoadedState(structuredClone(rec.state));
-  } catch {
-    return null;
-  }
-}
-
-export function deleteSaveSlot(slotId: SaveSlotId): boolean {
-  try {
-    if (typeof localStorage === "undefined") return false;
-    const map = readStoredSlotsMap();
-    delete map[slotId];
-    localStorage.setItem(SLOTS_STORAGE_KEY, JSON.stringify(map));
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export function saveGameToStorage(state: GameState): boolean {
-  return saveGameToSlot(state, "slot_1");
-}
-
-export function loadGameFromStorage(): GameState | null {
-  const slots = readStoredSlotsMap();
-  const latest = Object.values(slots)
-    .filter((s): s is StoredSaveSlot => Boolean(s?.state))
-    .sort((a, b) => b.savedAtUtcMs - a.savedAtUtcMs)[0];
-  if (latest) return hydrateLoadedState(structuredClone(latest.state));
-  return null;
-}
-
-export function hasSavedGameInStorage(): boolean {
-  try {
-    return listSaveSlots().some((s) => s !== null);
-  } catch {
-    return false;
-  }
 }

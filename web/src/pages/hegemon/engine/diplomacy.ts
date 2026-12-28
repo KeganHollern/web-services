@@ -14,6 +14,7 @@ import {
   checkEscalateToTotalWar,
   checkNationDefconEligibility,
   clearHostilitiesBorderBaseline,
+  closeConflictsOfEliminatedNation,
   computeCeasefireMilitaryPower,
   computeLiveBilateralBorderChains,
   computeOccupiedTerritoryShare,
@@ -33,6 +34,7 @@ import {
   ensureOccupationGrid,
   extractSmoothContours,
   getCoreLandHeldRatio,
+  transferGridControl,
 } from "./frontline";
 import { bearingRad, clamp, clampLat, destinationGeo, haversineKm, normalizeLon } from "./geo";
 import {
@@ -45,7 +47,24 @@ import {
   snapToNearestOcean,
   snapToNearestPermittedLand,
 } from "./nav";
+import {
+  ensureOccupationRecord,
+  stepResistance,
+  syncHeldSites,
+  UPRISING_RESISTANCE,
+} from "./occupation";
 import { nextRandom } from "./prng";
+import {
+  breakTradeDeal,
+  describeOffer,
+  describeTradeDeal,
+  getTradeDeal,
+  imposeTribute,
+  flipQuote,
+  quoteTradeDeal,
+  RESOURCE_LABEL,
+  signTradeDeal,
+} from "./trade";
 import type {
   ActivePopupEvent,
   BilateralEdge,
@@ -60,9 +79,7 @@ import type {
   NationState,
   NewsWireItem,
   OccupationLaw,
-  OccupationRecord,
   PendingPeaceDeal,
-  ResourceKey,
   UnitDomain,
   UnitState,
   UnitType,
@@ -77,47 +94,16 @@ import {
 const MAX_NEWS_WIRE = 60;
 const TICKS_PER_DAY = 8;
 
-export const OCCUPATION_LAW_SPECS: Readonly<
-  Record<
-    OccupationLaw,
-    {
-      readonly garrisonMult: number;
-      readonly compliancePerDay: number;
-      readonly resistanceTargetMod: number;
-      readonly resourceYieldMod: number;
-      readonly gdpYieldMod: number;
-    }
-  >
-> = {
-  LOCAL_AUTONOMY: {
-    garrisonMult: 0.4,
-    compliancePerDay: 0.09,
-    resistanceTargetMod: 10,
-    resourceYieldMod: -0.15,
-    gdpYieldMod: -0.15,
-  },
-  MILITARY_GOVERNOR: {
-    garrisonMult: 1.0,
-    compliancePerDay: 0.05,
-    resistanceTargetMod: 0,
-    resourceYieldMod: 0,
-    gdpYieldMod: 0,
-  },
-  MARTIAL_LAW: {
-    garrisonMult: 1.6,
-    compliancePerDay: 0.015,
-    resistanceTargetMod: -25,
-    resourceYieldMod: 0.05,
-    gdpYieldMod: -0.1,
-  },
-  HARSH_EXTRACTION: {
-    garrisonMult: 1.9,
-    compliancePerDay: -0.02,
-    resistanceTargetMod: 25,
-    resourceYieldMod: 0.45,
-    gdpYieldMod: 0.3,
-  },
+/** Troops each occupation law ties down, relative to a military governor. */
+export const OCCUPATION_LAW_GARRISON: Readonly<Record<OccupationLaw, number>> = {
+  LOCAL_AUTONOMY: 0.4,
+  MILITARY_GOVERNOR: 1.0,
+  MARTIAL_LAW: 1.6,
+  HARSH_EXTRACTION: 1.9,
 };
+
+/** Days of simmering unrest before an armed uprising breaks out. */
+const UPRISING_BUILDUP_DAYS = 120;
 
 const DIPLO_PP_COST: Readonly<
   Record<Extract<GameCommand, { type: "DIPLO_ACTION" }>["action"], number>
@@ -933,6 +919,7 @@ function hasControlledCellsInOccupationGrid(
 }
 
 export function syncOccupationRecords(state: GameState): Map<string, CityState[]> {
+  syncHeldSites(state);
   const occupiedCitiesByPair = new Map<string, CityState[]>();
   const controlledCountByNation: Record<NationId, number> = {};
 
@@ -948,19 +935,7 @@ export function syncOccupationRecords(state: GameState): Map<string, CityState[]
     if (list) list.push(city);
     else occupiedCitiesByPair.set(key, [city]);
 
-    const occupier = state.nations[city.controllerId];
-    if (occupier && !occupier.occupations[city.countryId]) {
-      occupier.occupations[city.countryId] = {
-        originalOwnerId: city.countryId,
-        occupierId: city.controllerId,
-        law: "MILITARY_GOVERNOR",
-        resistance: 26,
-        compliance: 8,
-        garrisonFulfillment: 1,
-        highResistanceDays: 0,
-        inExile: (controlledCountByNation[city.countryId] ?? 0) === 0,
-      };
-    }
+    ensureOccupationRecord(state, city.controllerId, city.countryId);
   }
 
   // Also ensure occupation records exist for painted frontline/annexed border strips without cities
@@ -970,17 +945,11 @@ export function syncOccupationRecords(state: GameState): Map<string, CityState[]
       if (factionId === countryId || owner?.puppetOf === factionId) continue;
       const occupier = state.nations[factionId];
       if (!occupier || !occupier.alive) continue;
-      if (!occupier.occupations[countryId] && hasControlledCellsInOccupationGrid(state, factionId, countryId)) {
-        occupier.occupations[countryId] = {
-          originalOwnerId: countryId,
-          occupierId: factionId,
-          law: "MILITARY_GOVERNOR",
-          resistance: 24,
-          compliance: 10,
-          garrisonFulfillment: 1,
-          highResistanceDays: 0,
-          inExile: (controlledCountByNation[countryId] ?? 0) === 0,
-        };
+      if (
+        !occupier.occupations[countryId] &&
+        hasControlledCellsInOccupationGrid(state, factionId, countryId)
+      ) {
+        ensureOccupationRecord(state, factionId, countryId);
       }
     }
   }
@@ -1134,7 +1103,7 @@ function stepStaggeredDiplomaticDrift(state: GameState, nationIds: readonly Nati
       }
 
       let eq = computeAlignmentBaselineRelation(nation, peer);
-      if (edge.resourcePact) eq += 16;
+      if (edge.tradeDeal) eq += 16;
       if (edge.guarantee || peer.relations[nation.id]?.guarantee) eq += 12;
       eq += edge.advisorTier * 5;
 
@@ -1350,13 +1319,8 @@ function stepProxyOperations(state: GameState, nationIds: readonly NationId[]): 
       }
 
       if (edge.fundingSeparatists) {
-        const occupiedKeys = Object.keys(target.occupations);
-        if (occupiedKeys.length > 0) {
-          for (const occId of occupiedKeys) {
-            const occ = target.occupations[occId];
-            occ.resistance = clamp(occ.resistance + 0.9, 0, 100);
-          }
-        } else {
+        // Resistance in land the target occupies is raised by stepResistance
+        if (Object.keys(target.occupations).length === 0) {
           // Low-stability border city unrest when target holds no foreign occupations
           target.stability = clamp(target.stability - 0.08, 5, 98);
           let borderCity: CityState | undefined;
@@ -1464,8 +1428,9 @@ function stepProxyOperations(state: GameState, nationIds: readonly NationId[]): 
   }
 }
 
-function stepOccupationsResistanceAndCompliance(state: GameState): void {
+function stepOccupations(state: GameState): void {
   const occupiedCitiesByPair = syncOccupationRecords(state);
+  stepResistance(state);
 
   for (const nation of Object.values(state.nations)) {
     const occEntries = Object.entries(nation.occupations);
@@ -1482,8 +1447,9 @@ function stepOccupationsResistanceAndCompliance(state: GameState): void {
 
     for (const [occupiedId, occ] of occEntries) {
       const cities = occupiedCitiesByPair.get(`${nation.id}::${occupiedId}`) ?? [];
-      const spec = OCCUPATION_LAW_SPECS[occ.law];
-      const resistancePressure = 0.7 + 0.75 * (occ.resistance / 100);
+      const garrisonMult = OCCUPATION_LAW_GARRISON[occ.law];
+      // Settled land needs no garrison
+      const resistancePressure = occ.resistance > 0 ? 0.7 + 0.75 * (occ.resistance / 100) : 0;
 
       let rawMP = 0;
       let rawIC = 0;
@@ -1492,8 +1458,8 @@ function stepOccupationsResistanceAndCompliance(state: GameState): void {
         rawIC += 0.08 + city.vp * 0.014;
       }
 
-      const reqMP = rawMP * spec.garrisonMult * resistancePressure;
-      const reqIC = rawIC * spec.garrisonMult * resistancePressure;
+      const reqMP = rawMP * garrisonMult * resistancePressure;
+      const reqIC = rawIC * garrisonMult * resistancePressure;
       reqMpByOcc[occupiedId] = reqMP;
       reqIcByOcc[occupiedId] = reqIC;
       totalReqMP += reqMP;
@@ -1509,44 +1475,8 @@ function stepOccupationsResistanceAndCompliance(state: GameState): void {
       const cities = occupiedCitiesByPair.get(`${nation.id}::${occupiedId}`);
       if (!cities || cities.length === 0) continue;
 
-      const spec = OCCUPATION_LAW_SPECS[occ.law];
       const reqMP = reqMpByOcc[occupiedId] ?? 1;
       occ.garrisonFulfillment = fulfillment;
-
-      // Resistance target & daily drift
-      const activeWarBonus = areAtWar(state, nation.id, occupiedId)
-        ? occ.inExile
-          ? 18
-          : 12
-        : 0;
-      let externalSeparatistSupport = 0;
-      for (const other of Object.values(state.nations)) {
-        if (other.alive && other.id !== nation.id && other.relations[nation.id]?.fundingSeparatists) {
-          externalSeparatistSupport += 16;
-        }
-      }
-      const stabilityPenalty = nation.stability < 45 ? (45 - nation.stability) * 0.35 : 0;
-      const resTarget = clamp(
-        42 +
-          activeWarBonus +
-          Math.min(32, externalSeparatistSupport) +
-          spec.resistanceTargetMod -
-          occ.compliance * 0.55 +
-          (1 - fulfillment) * 62 +
-          stabilityPenalty,
-        0,
-        100,
-      );
-
-      const driftRate = resTarget >= occ.resistance ? 0.1 : 0.06;
-      occ.resistance = clamp(occ.resistance + (resTarget - occ.resistance) * driftRate, 0, 100);
-
-      // Compliance daily drift
-      const compDelta =
-        spec.compliancePerDay >= 0
-          ? spec.compliancePerDay * (0.35 + 0.65 * fulfillment) - (occ.resistance > 72 ? 0.015 : 0)
-          : spec.compliancePerDay - (occ.resistance > 65 ? 0.015 : 0);
-      occ.compliance = clamp(occ.compliance + compDelta, 0, 100);
 
       // Partisan garrison casualties when resistance > 20
       if (occ.resistance > 20) {
@@ -1556,18 +1486,11 @@ function stepOccupationsResistanceAndCompliance(state: GameState): void {
         nation.warExhaustion = clamp(nation.warExhaustion + casualtyK * 0.035, 0, 100);
       }
 
-      // Infrastructure & supply sabotage when resistance >= 40
-      if (occ.resistance >= 40) {
-        const sabotage = 0.02 + ((occ.resistance - 40) / 60) * 0.09;
-        for (const city of cities) {
-          city.supplyDamage = clamp(city.supplyDamage + sabotage, 0, 1);
-        }
-      }
-
-      // Partisan unrest / uprising when resistance >= 88 for >= 6 days
-      if (occ.resistance >= 88) {
+      // Uprisings interrupt the slow decline in resistance; they never lower it
+      if (occ.resistance >= UPRISING_RESISTANCE) {
         occ.highResistanceDays += 1;
-        if (occ.highResistanceDays >= 18) {
+        if (occ.highResistanceDays >= UPRISING_BUILDUP_DAYS) {
+          occ.highResistanceDays = 0;
           const revoltCity =
             cities.find((c) => c.isCapital) ??
             cities.reduce((best, c) => (c.popM > best.popM ? c : best), cities[0]);
@@ -1600,9 +1523,6 @@ function stepOccupationsResistanceAndCompliance(state: GameState): void {
               targetCityId: revoltCity.id,
             });
 
-            occ.resistance = 48;
-            occ.highResistanceDays = 0;
-
             pushNewsWire(
               state,
               "CONFLICT",
@@ -1616,9 +1536,6 @@ function stepOccupationsResistanceAndCompliance(state: GameState): void {
             revoltCity.nodeHealth = clamp(revoltCity.nodeHealth - 0.08, 0.2, 1);
             nation.manpowerPoolK = Math.max(0, nation.manpowerPoolK - 3);
             nation.stability = clamp(nation.stability - 2, 5, 98);
-            occ.resistance = 52;
-            occ.highResistanceDays = 0;
-
             pushNewsWire(
               state,
               "CONFLICT",
@@ -1777,8 +1694,7 @@ function stepChokepointDisruptionReactions(state: GameState): void {
           snapshotHostilitiesBorderBaseline(state, respId, disruptorId);
           eResp.guarantee = false;
           eDis.guarantee = false;
-          eResp.resourcePact = undefined;
-          eDis.resourcePact = undefined;
+          breakTradeDeal(state, respId, disruptorId);
           eResp.relation = clamp(eResp.relation - 22, -100, 100);
           eDis.relation = clamp(eDis.relation - 22, -100, 100);
           pushNewsWire(
@@ -1794,8 +1710,7 @@ function stepChokepointDisruptionReactions(state: GameState): void {
             eDis.stance = "SANCTIONED_EMBARGOED";
           }
           eResp.tariffExtra = 1;
-          eResp.resourcePact = undefined;
-          eDis.resourcePact = undefined;
+          breakTradeDeal(state, respId, disruptorId);
           eResp.guarantee = false;
           eDis.guarantee = false;
           eResp.relation = clamp(eResp.relation - 20, -100, 100);
@@ -1865,8 +1780,8 @@ export function stepDailyDiplomacyAndOccupation(state: GameState): void {
   // 5. Proxy Operations (fundingOpposition & fundingSeparatists)
   stepProxyOperations(state, nationIds);
 
-  // 6. HOI4-Style Occupation, Resistance & Compliance
-  stepOccupationsResistanceAndCompliance(state);
+  // 6. Occupation: resistance decay, garrisons & uprisings
+  stepOccupations(state);
 }
 
 function chargeTreasuryOrDebt(nation: NationState, costB: number, strictCash = false): boolean {
@@ -1901,20 +1816,6 @@ function recomputeSwiftSanctionedFlag(state: GameState, target: NationState): vo
     }
   }
   target.swiftSanctioned = sanctionedByHub;
-}
-
-function pickBestResourceForPact(target: NationState): ResourceKey {
-  const keys: readonly ResourceKey[] = ["ENG", "MIN", "CHIP"];
-  let best: ResourceKey = "ENG";
-  let bestScore = -Infinity;
-  for (const k of keys) {
-    const score = (target.resourceSupply[k] ?? 0) - (target.resourceDemand[k] ?? 0) * 0.5;
-    if (score > bestScore) {
-      bestScore = score;
-      best = k;
-    }
-  }
-  return best;
 }
 
 export function computeBilateralWarComparison(
@@ -1991,8 +1892,7 @@ function openWarBetweenPair(state: GameState, attackerId: NationId, defenderId: 
   e2.relation = -100;
   e1.threat = clamp(e1.threat + 45, 0, 100);
   e2.threat = clamp(e2.threat + 65, 0, 100);
-  e1.resourcePact = undefined;
-  e2.resourcePact = undefined;
+  breakTradeDeal(state, attackerId, defenderId);
   e1.guarantee = false;
   e2.guarantee = false;
   e1.tariffExtra = 1;
@@ -2287,37 +2187,7 @@ function resolvePeaceDealInternal(
           city.siegeWedgesMask = 0;
         }
       }
-      // Scrub loser's weights off victor's homeland occupationGrid if present
-      const victorGrid = state.occupationGrids[victor.id];
-      if (victorGrid) {
-        if (victorGrid.weights[loser.id]) {
-          const totalV = victorGrid.width * victorGrid.height;
-          if (!victorGrid.weights[victor.id]) {
-            victorGrid.weights[victor.id] = new Array<number>(totalV).fill(0);
-          }
-          for (let idx = 0; idx < totalV; idx++) {
-            if (victorGrid.landMask[idx] === 1) {
-              victorGrid.weights[victor.id][idx] += victorGrid.weights[loser.id][idx] ?? 0;
-              victorGrid.weights[loser.id][idx] = 0;
-            }
-          }
-        }
-        const otherForeignOnVictor = victorGrid.factions.some(
-          (fid) =>
-            fid !== victor.id &&
-            fid !== loser.id &&
-            hasControlledCellsInOccupationGrid(state, fid, victor.id),
-        );
-        if (!otherForeignOnVictor) {
-          delete state.occupationGrids[victor.id];
-        } else {
-          victorGrid.cachedContours = extractSmoothContours(state, victorGrid).map((c) => ({
-            ...c,
-            intensity: 0,
-          }));
-          victorGrid.dirty = false;
-        }
-      }
+      transferGridControl(state, victor.id, loser.id, victor.id);
 
       ev.stance = "NEUTRAL";
       el.stance = "NEUTRAL";
@@ -2390,6 +2260,13 @@ function resolvePeaceDealInternal(
           if (grid.landMask[idx] !== 1) continue;
           const wVictor = grid.weights[victor.id][idx] ?? 0;
           const wLoser = grid.weights[loser.id][idx] ?? 0;
+          const thirdPartyHolds = grid.factions.some(
+            (fid) =>
+              fid !== victor.id &&
+              fid !== loser.id &&
+              (grid.weights[fid]?.[idx] ?? 0) > Math.max(wVictor, wLoser),
+          );
+          if (thirdPartyHolds) continue;
           if (wVictor >= 0.42 && wVictor >= wLoser * 0.85) {
             for (const fid of grid.factions) {
               if (!grid.weights[fid]) grid.weights[fid] = new Array<number>(total).fill(0);
@@ -2404,8 +2281,7 @@ function resolvePeaceDealInternal(
 
         // Flip ONLY loser cities standing inside victor's annexed cells (or >= 55% besieged by victor)
         for (const city of Object.values(state.cities)) {
-          if (city.countryId !== loser.id && city.controllerId !== loser.id) continue;
-          if (city.controllerId === victor.id) continue;
+          if (city.controllerId !== loser.id) continue;
           const cx = clamp(Math.floor((city.pos.lon - grid.minLon) / dLon), 0, grid.width - 1);
           const cy = clamp(Math.floor((city.pos.lat - grid.minLat) / dLat), 0, grid.height - 1);
           const cellOwnedByVictor = (grid.weights[victor.id][cy * grid.width + cx] ?? 0) >= 0.5;
@@ -2430,7 +2306,8 @@ function resolvePeaceDealInternal(
 
       if (fullAnnex) {
         for (const city of Object.values(state.cities)) {
-          if (city.countryId === loser.id || city.controllerId === loser.id) {
+          // Cities already held by another country stay with that country
+          if (city.controllerId === loser.id) {
             city.controllerId = victor.id;
             city.siegeProgress = 0;
             city.siegeAttackerId = undefined;
@@ -2443,7 +2320,8 @@ function resolvePeaceDealInternal(
             delete state.units[uid];
           }
         }
-        delete state.occupationGrids[loser.id];
+        transferGridControl(state, loser.id, loser.id, victor.id);
+        closeConflictsOfEliminatedNation(state, loser.id);
       } else if (grid) {
         if (capturedCells > 0) {
           grid.cachedContours = extractSmoothContours(state, grid).map((c) => ({
@@ -2473,17 +2351,8 @@ function resolvePeaceDealInternal(
         hasControlledCellsInOccupationGrid(state, victor.id, loser.id);
 
       if (holdsAnyTerritory) {
-        const prevOcc: OccupationRecord | undefined = victor.occupations[loser.id];
-        victor.occupations[loser.id] = {
-          originalOwnerId: loser.id,
-          occupierId: victor.id,
-          law: prevOcc?.law ?? "LOCAL_AUTONOMY",
-          resistance: clamp(Math.min(35, prevOcc?.resistance ?? 24), 0, 100),
-          compliance: Math.max(18, prevOcc?.compliance ?? 18),
-          garrisonFulfillment: prevOcc?.garrisonFulfillment ?? 1,
-          highResistanceDays: 0,
-          inExile: false,
-        };
+        syncHeldSites(state);
+        ensureOccupationRecord(state, victor.id, loser.id, "LOCAL_AUTONOMY");
       } else {
         delete victor.occupations[loser.id];
       }
@@ -2507,7 +2376,7 @@ function resolvePeaceDealInternal(
 
     case "PUPPET": {
       for (const city of Object.values(state.cities)) {
-        if (city.countryId === loser.id) {
+        if (city.countryId === loser.id && city.controllerId === victor.id) {
           city.controllerId = loser.id;
         } else if (city.countryId === victor.id && city.controllerId === loser.id) {
           city.controllerId = victor.id;
@@ -2525,8 +2394,8 @@ function resolvePeaceDealInternal(
 
       delete victor.occupations[loser.id];
       delete loser.occupations[victor.id];
-      delete state.occupationGrids[loser.id];
-      delete state.occupationGrids[victor.id];
+      transferGridControl(state, loser.id, victor.id, loser.id);
+      transferGridControl(state, victor.id, loser.id, victor.id);
 
       ev.stance = "ALLY";
       el.stance = "ALLY";
@@ -2571,8 +2440,8 @@ function resolvePeaceDealInternal(
       }
       delete victor.occupations[loser.id];
       delete loser.occupations[victor.id];
-      delete state.occupationGrids[loser.id];
-      delete state.occupationGrids[victor.id];
+      transferGridControl(state, loser.id, victor.id, loser.id);
+      transferGridControl(state, victor.id, loser.id, victor.id);
 
       const reparationsB = Math.round(
         clamp(loser.gdpB * 0.08 + Math.max(0, loser.treasuryB * 0.35), 10, 450),
@@ -2586,13 +2455,11 @@ function resolvePeaceDealInternal(
       }
       victor.treasuryB += reparationsB;
 
-      const pactResource = pickBestResourceForPact(loser);
       ev.stance = "NEUTRAL";
       el.stance = "NEUTRAL";
       ev.conflictStartedDay = undefined;
       el.conflictStartedDay = undefined;
-      ev.resourcePact = pactResource;
-      el.resourcePact = pactResource;
+      const tribute = imposeTribute(state, victor.id, loser.id);
       ev.tariffExtra = 0;
       el.tariffExtra = 0;
       ev.truceUntilTick = truceTicks;
@@ -2610,7 +2477,7 @@ function resolvePeaceDealInternal(
         -3,
         victor.id,
         getNationFocusPos(state, loser.id),
-        `[MARKET] PEACE & REPARATIONS: ${loser.name.toUpperCase()} TRANSFERS $${reparationsB}B & ${pactResource} CONCESSIONS TO ${victor.name.toUpperCase()}`,
+        `[MARKET] PEACE & REPARATIONS: ${loser.name.toUpperCase()} TRANSFERS $${reparationsB}B${tribute ? ` & ${describeOffer(tribute).toUpperCase()} A DAY` : ""} TO ${victor.name.toUpperCase()}`,
       );
       break;
     }
@@ -2914,6 +2781,67 @@ export function applyAcceptedCeasefire(
     getNationFocusPos(state, receiverId),
     headline,
   );
+}
+
+/**
+ * Puts a ceasefire offer from an AI country in front of the player. Nothing changes until they answer,
+ * and an offer left unanswered counts as a no.
+ */
+export function offerCeasefireToPlayer(state: GameState, senderId: NationId, terms: CeasefireTerms): void {
+  const playerId = state.playerNationId;
+  const sender = state.nations[senderId];
+  if (!sender || !areHostileOrAtWar(state, senderId, playerId)) return;
+
+  sender.flags[`ceasefire_offered_${playerId}`] = {
+    value: true,
+    setOnDay: state.day,
+    expiresOnDay: state.day + 75,
+  };
+  state.worldFlags.last_ai_ceasefire_offer_day = state.day;
+  const alreadyAsking = state.activeEvents.some(
+    (ev) => ev.eventId === "DIPLO_PROPOSAL_CEASEFIRE" && ev.counterpartyId === senderId,
+  );
+  if (alreadyAsking) return;
+
+  const truceBadge = areAtFullWar(state, senderId, playerId) ? "4-Year Truce" : "180-Day Truce";
+  const isRestore = terms === "RESTORE_BORDERS";
+  state.activeEvents.push({
+    uid: `evt_cf_prop_${senderId}_${state.tick}`,
+    eventId: "DIPLO_PROPOSAL_CEASEFIRE",
+    targetNationId: playerId,
+    counterpartyId: senderId,
+    title: isRestore
+      ? `${sender.name} Offers Ceasefire — Restore Borders`
+      : `${sender.name} Proposes Frontline Ceasefire`,
+    description: isRestore
+      ? `${sender.name} proposes ending hostilities and withdrawing forces to restore original sovereign borders.`
+      : `${sender.name} proposes freezing the conflict along the current frontline under a bilateral truce.`,
+    category: "GEOPOLITICS",
+    urgency: "MAJOR",
+    createdDay: state.day,
+    expiresDay: state.day + 6,
+    defaultOptionId: "DECLINE_CEASEFIRE",
+    options: [
+      {
+        id: "ACCEPT_CEASEFIRE",
+        label: isRestore ? "Accept — Restore Original Borders" : "Accept — Freeze Frontlines",
+        subtext: isRestore
+          ? "Restore pre-war sovereign borders and stand down forces."
+          : "Shift borders to the current frontline and sign truce.",
+        badges: [
+          { text: isRestore ? "Original Borders Restored" : "Current Line Frozen", tone: "positive" },
+          { text: truceBadge, tone: "neutral" },
+        ],
+      },
+      {
+        id: "DECLINE_CEASEFIRE",
+        label: "Reject Ceasefire",
+        subtext: "Refuse terms and continue active military operations.",
+        badges: [{ text: "Continue Conflict", tone: "warning" }],
+      },
+    ],
+    context: { senderId, terms },
+  });
 }
 
 /**
@@ -3412,18 +3340,7 @@ export function executeDiploCommand(
       (c) => c.controllerId === actorId && c.countryId === cmd.occupiedNationId,
     );
     if (holdsAnyCity && cmd.occupiedNationId !== actorId) {
-      actor.occupations[cmd.occupiedNationId] = {
-        originalOwnerId: cmd.occupiedNationId,
-        occupierId: actorId,
-        law: cmd.law,
-        resistance: 25,
-        compliance: 8,
-        garrisonFulfillment: 1,
-        highResistanceDays: 0,
-        inExile: !Object.values(state.cities).some(
-          (c) => c.controllerId === cmd.occupiedNationId,
-        ),
-      };
+      ensureOccupationRecord(state, actorId, cmd.occupiedNationId, cmd.law);
     }
     return;
   }
@@ -3488,7 +3405,6 @@ export function executeDiploCommand(
 
   // Allow toggling off active proxy funding, security guarantees, or resource pacts for 0 PP
   const curEdge = getEdge(state, actorId, targetId);
-  const targetCurEdge = getEdge(state, targetId, actorId);
   if (cmd.action === "FUND_OPPOSITION" && curEdge.fundingOpposition) {
     ensureEdge(state, actorId, targetId).fundingOpposition = false;
     return;
@@ -3508,17 +3424,20 @@ export function executeDiploCommand(
     );
     return;
   }
-  if (cmd.action === "SIGN_RESOURCE_PACT" && (curEdge.resourcePact || targetCurEdge.resourcePact)) {
-    const prevPact = curEdge.resourcePact ?? targetCurEdge.resourcePact;
-    ensureEdge(state, actorId, targetId).resourcePact = undefined;
-    ensureEdge(state, targetId, actorId).resourcePact = undefined;
-    pushNewsWire(
-      state,
-      "MARKET",
-      `${actor.name} terminates ${prevPact} resource supply pact with ${target.name}.`,
-      actorId,
-      getNationFocusPos(state, targetId),
-    );
+  if (cmd.action === "SIGN_RESOURCE_PACT" && getTradeDeal(state, actorId, targetId)) {
+    breakTradeDeal(state, actorId, targetId);
+    if (isHuman || targetId === state.playerNationId || actor.isMajor || target.isMajor) {
+      pushNewsWire(
+        state,
+        "MARKET",
+        `${actor.name} ends its trade deal with ${target.name}.`,
+        actorId,
+        getNationFocusPos(state, targetId),
+      );
+    }
+    if (!isHuman) {
+      ensureEdge(state, actorId, targetId).cooldownUntilTick = state.tick + TICKS_PER_DAY * 60;
+    }
     return;
   }
 
@@ -3842,8 +3761,7 @@ export function executeDiploCommand(
         e2.stance = "SANCTIONED_EMBARGOED";
       }
       e1.tariffExtra = 1.0;
-      e1.resourcePact = undefined;
-      e2.resourcePact = undefined;
+      breakTradeDeal(state, actorId, targetId);
       e1.guarantee = false;
       e2.guarantee = false;
       e1.cooldownUntilTick = stdCooldownTicks;
@@ -3880,8 +3798,7 @@ export function executeDiploCommand(
       snapshotHostilitiesBorderBaseline(state, actorId, targetId);
       e1.guarantee = false;
       e2.guarantee = false;
-      e1.resourcePact = undefined;
-      e2.resourcePact = undefined;
+      breakTradeDeal(state, actorId, targetId);
       if (wasAlly) {
         actor.flags[`left_ally_${targetId}`] = {
           value: true,
@@ -3917,65 +3834,15 @@ export function executeDiploCommand(
     case "OFFER_CEASEFIRE": {
       if (!areHostileOrAtWar(state, actorId, targetId)) return;
       const terms: CeasefireTerms = cmd.ceasefireTerms ?? "RETAIN_GAINS";
-      const isFullWar = areAtFullWar(state, actorId, targetId);
 
       // AI offering ceasefire to human player -> show Accept / Reject popup (with 75-day anti-spam cooldown)
       if (targetId === state.playerNationId) {
-        const cdKey = `ceasefire_offered_${targetId}`;
-        const cdFlag = actor.flags[cdKey];
+        const cdFlag = actor.flags[`ceasefire_offered_${targetId}`];
         if (cdFlag?.value && (cdFlag.expiresOnDay === undefined || state.day < cdFlag.expiresOnDay)) {
           return;
         }
         actor.politicalPower = Math.max(0, actor.politicalPower - ppCost);
-        actor.flags[cdKey] = {
-          value: true,
-          setOnDay: state.day,
-          expiresOnDay: state.day + 75,
-        };
-        state.worldFlags.last_ai_ceasefire_offer_day = state.day;
-
-        const truceBadge = isFullWar ? "4-Year Truce" : "180-Day Truce";
-        const isRestore = terms === "RESTORE_BORDERS";
-        state.activeEvents.push({
-          uid: `evt_cf_prop_${actorId}_${state.tick}`,
-          eventId: "DIPLO_PROPOSAL_CEASEFIRE",
-          targetNationId: targetId,
-          counterpartyId: actorId,
-          title: isRestore
-            ? `${actor.name} Offers Ceasefire — Restore Borders`
-            : `${actor.name} Proposes Frontline Ceasefire`,
-          description: isRestore
-            ? `${actor.name} proposes ending hostilities and withdrawing forces to restore original sovereign borders.`
-            : `${actor.name} proposes freezing the conflict along the current frontline under a bilateral truce.`,
-          category: "GEOPOLITICS",
-          urgency: "MAJOR",
-          createdDay: state.day,
-          expiresDay: state.day + 6,
-          defaultOptionId: "DECLINE_CEASEFIRE",
-          options: [
-            {
-              id: "ACCEPT_CEASEFIRE",
-              label: isRestore ? "Accept — Restore Original Borders" : "Accept — Freeze Frontlines",
-              subtext: isRestore
-                ? "Restore pre-war sovereign borders and stand down forces."
-                : "Shift borders to the current frontline and sign truce.",
-              badges: [
-                {
-                  text: isRestore ? "Original Borders Restored" : "Current Line Frozen",
-                  tone: "positive",
-                },
-                { text: truceBadge, tone: "neutral" },
-              ],
-            },
-            {
-              id: "DECLINE_CEASEFIRE",
-              label: "Reject Ceasefire",
-              subtext: "Refuse terms and continue active military operations.",
-              badges: [{ text: "Continue Conflict", tone: "warning" }],
-            },
-          ],
-          context: { senderId: actorId, terms },
-        });
+        offerCeasefireToPlayer(state, actorId, terms);
         break;
       }
 
@@ -4393,8 +4260,6 @@ export function executeDiploCommand(
 
     case "SIGN_RESOURCE_PACT": {
       if (areHostileOrAtWar(state, actorId, targetId)) return;
-      const chosenRes = cmd.resource ?? pickBestResourceForPact(target);
-
       // AI proposing trade pact to player -> push explicit Accept/Decline popup!
       if (targetId === state.playerNationId) {
         const propCdKey = `pact_prop_to_${targetId}`;
@@ -4409,6 +4274,10 @@ export function executeDiploCommand(
             ev.counterpartyId === actorId,
         );
         if (alreadyOpen) return;
+        const offer = flipQuote(quoteTradeDeal(state, actorId, targetId, cmd.resource));
+        if (!offer.ok) return;
+        const youGive = describeOffer(offer.gives);
+        const youGet = describeOffer(offer.gets);
 
         actor.politicalPower -= ppCost;
         ensureEdge(state, actorId, targetId).cooldownUntilTick = stdCooldownTicks;
@@ -4422,8 +4291,8 @@ export function executeDiploCommand(
           eventId: "DIPLO_PROPOSAL_PACT",
           targetNationId: targetId,
           counterpartyId: actorId,
-          title: `${chosenRes} Trade Pact Proposal from ${actor.name}`,
-          description: `${actor.name} proposes a bilateral ${chosenRes} strategic supply pact and mutual tariff waiver with ${target.name}.`,
+          title: `Trade Offer from ${actor.name}`,
+          description: `${actor.name} offers ${youGet} a day in return for ${youGive} a day.`,
           category: "ECONOMY",
           urgency: "ROUTINE",
           createdDay: state.day,
@@ -4432,26 +4301,32 @@ export function executeDiploCommand(
           options: [
             {
               id: "ACCEPT_PACT",
-              label: `Sign ${chosenRes} Trade Pact`,
-              subtext: `Open privileged ${chosenRes} supply flows and bilateral trade dividend with ${actor.name}.`,
+              label: "Sign Trade Deal",
+              subtext: "Amounts stay fixed until either side ends the deal.",
               badges: [
-                { text: `${chosenRes} Supply Pact`, tone: "positive" },
-                { text: "+14 Relations", tone: "positive" },
+                { text: `+${youGet}/d`, tone: "positive" },
+                { text: `-${youGive}/d`, tone: "negative" },
               ],
             },
             {
               id: "DECLINE_PACT",
-              label: "Decline Trade Pact",
-              subtext: "Decline bilateral resource supply commitments.",
+              label: "Decline",
+              subtext: `Keep our ${youGive} a day at home.`,
               badges: [{ text: "No Change", tone: "neutral" }],
             },
           ],
-          context: { senderId: actorId, resource: chosenRes },
+          context: {
+            senderId: actorId,
+            giveResource: offer.gives.resource,
+            giveAmount: offer.gives.amount,
+            getResource: offer.gets.resource,
+            getAmount: offer.gets.amount,
+          },
         });
         break;
       }
 
-      const evalRes = evaluateDiploProposalAcceptance(state, actorId, targetId, "TRADE_PACT");
+      const evalRes = evaluateDiploProposalAcceptance(state, actorId, targetId, "TRADE_PACT", cmd.resource);
       if (!evalRes.accept) {
         const e1 = ensureEdge(state, actorId, targetId);
         if (isHuman) {
@@ -4463,7 +4338,7 @@ export function executeDiploCommand(
           pushNewsWire(
             state,
             "MARKET",
-            `[DIPLOMACY] ${target.name} DECLINES ${chosenRes} trade pact with ${actor.name} (${evalRes.reason}).`,
+            `[DIPLOMACY] ${target.name} DECLINES a trade deal with ${actor.name} (${evalRes.reason}).`,
             targetId,
             getNationFocusPos(state, targetId),
           );
@@ -4473,11 +4348,16 @@ export function executeDiploCommand(
         break;
       }
 
-      actor.politicalPower -= ppCost;
       const e1 = ensureEdge(state, actorId, targetId);
       const e2 = ensureEdge(state, targetId, actorId);
-      e1.resourcePact = chosenRes;
-      e2.resourcePact = chosenRes;
+      const deal = signTradeDeal(
+        state,
+        actorId,
+        targetId,
+        quoteTradeDeal(state, actorId, targetId, cmd.resource),
+      );
+      if (!deal) return;
+      actor.politicalPower -= ppCost;
       e1.tariffExtra = 0;
       e2.tariffExtra = 0;
       e1.cooldownUntilTick = stdCooldownTicks;
@@ -4490,15 +4370,15 @@ export function executeDiploCommand(
         pushNewsWire(
           state,
           "MARKET",
-          `[DIPLOMACY] ${target.name} ACCEPTS strategic ${chosenRes} trade pact with ${actor.name}.`,
+          `[DIPLOMACY] ${target.name} ACCEPTS a trade deal with ${actor.name}: ${describeTradeDeal(deal)}.`,
           actorId,
           getNationFocusPos(state, targetId),
         );
-      } else if (actor.isMajor || target.isMajor) {
+      } else if (actor.isMajor && target.isMajor) {
         pushNewsWire(
           state,
           "MARKET",
-          `${actor.name} and ${target.name} sign strategic ${chosenRes} supply pact.`,
+          `${actor.name} and ${target.name} agree to swap ${RESOURCE_LABEL[deal.gives]} for ${RESOURCE_LABEL[deal.gets]}.`,
           actorId,
           getNationFocusPos(state, targetId),
         );
@@ -4519,6 +4399,7 @@ export function executeDiploCommand(
       const e1 = ensureEdge(state, actorId, targetId);
       const e2 = ensureEdge(state, targetId, actorId);
       e1.cooldownUntilTick = stdCooldownTicks;
+      const wasAlreadyHostile = areInHostilities(state, actorId, targetId);
 
       if (targetId === state.playerNationId) {
         e1.stance = "PROXY_HOSTILITY";
@@ -4626,9 +4507,7 @@ export function executeDiploCommand(
         }
         actor.treasuryB = Math.round((actor.treasuryB + transferB) * 100) / 100;
 
-        const forcedRes = cmd.resource ?? pickBestResourceForPact(target);
-        e1.resourcePact = forcedRes;
-        e2.resourcePact = forcedRes;
+        const tribute = imposeTribute(state, actorId, targetId);
         e1.tariffExtra = 0;
         e2.tariffExtra = 0;
         e1.truceUntilTick = state.tick + 90 * TICKS_PER_DAY;
@@ -4666,7 +4545,7 @@ export function executeDiploCommand(
           14,
           actorId,
           getNationFocusPos(state, targetId),
-          `[CONFLICT] ${target.name.toUpperCase()} FOLDS TO ${actor.name.toUpperCase()} ULTIMATUM — TRANSFERS $${transferB}B & FORCED ${forcedRes} PACT!`,
+          `[CONFLICT] ${target.name.toUpperCase()} FOLDS TO ${actor.name.toUpperCase()} ULTIMATUM — TRANSFERS $${transferB}B${tribute ? ` & ${describeOffer(tribute).toUpperCase()} A DAY` : ""}!`,
         );
       } else {
         // Target Defies Ultimatum!
@@ -4729,7 +4608,7 @@ export function executeDiploCommand(
                   ],
                 },
               ],
-              context: { targetId },
+              context: { targetId, wasAlreadyHostile },
             };
             state.activeEvents.push(defiedPopup);
           }

@@ -16,6 +16,7 @@ import {
   evaluateCeasefireAcceptance,
   getNationDefcon,
   hasNuclearArsenal,
+  standDownHostilities,
 } from "./conflict";
 import {
   addWorldInfamyAndOpinionShift,
@@ -23,10 +24,14 @@ import {
   computeWorldDefcon,
   declareWarWithCallToArms,
   hasActiveAllianceSplitFlag,
+  offerCeasefireToPlayer,
 } from "./diplomacy";
 import { clamp, clampLat, normalizeLon } from "./geo";
+import { addNationModifier, shockSpotPrice } from "./modifiers";
 import { snapToNearestOcean, snapToNearestPermittedLand } from "./nav";
+import { adjustOccupationResistance } from "./occupation";
 import { nextRandom } from "./prng";
+import { breakTradeDeal, describeTradeDeal, signTradeDeal, type TradeQuote } from "./trade";
 import type {
   ActivePopupEvent,
   BilateralEdge,
@@ -58,6 +63,12 @@ const MAX_NEWS_WIRE_ITEMS = 60;
 const DOCTRINE_SWITCH_PP_COST = 75;
 const DOCTRINE_COOLDOWN_DAYS = 180;
 const DECREE_COOLDOWN_DAYS = 30;
+/** How long an event's push on growth, credit or bond yields lasts. */
+const GROWTH_EFFECT_DAYS = 365;
+/** How long wartime surges in factory or research output last. */
+const SURGE_EFFECT_DAYS = 180;
+/** Occupied land below this level stays quiet. */
+const PARTISAN_EVENT_RESISTANCE = 40;
 
 // ============================================================================
 // 1. DATE & DETERMINISTIC WIRE HELPERS
@@ -220,8 +231,7 @@ function adjustBilateral(
       edgeBA.conflictStartedDay ??= state.day;
       edgeAB.guarantee = false;
       edgeBA.guarantee = false;
-      edgeAB.resourcePact = undefined;
-      edgeBA.resourcePact = undefined;
+      breakTradeDeal(state, aId, bId);
     } else if (
       resolvedStance === "NEUTRAL" ||
       resolvedStance === "RIVAL_TARIFFED" ||
@@ -253,9 +263,22 @@ function syncChokepointDisruptor(
   cp.blockadedBy = cp.disruptors[0];
 }
 
-function isAtWar(nation: NationState): boolean {
-  for (const edge of Object.values(nation.relations)) {
-    if (edge.stance === "DECLARED_WAR") return true;
+/** The exact terms an AI put in its trade offer, so the player signs what the popup showed. */
+function readOfferedTerms(popup: ActivePopupEvent): TradeQuote | undefined {
+  const read = (side: "give" | "get"): { resource: ResourceKey; amount: number } | null => {
+    const resource = popup.context?.[`${side}Resource`];
+    const amount = Number(popup.context?.[`${side}Amount`]);
+    if (resource !== "ENG" && resource !== "MIN" && resource !== "CHIP") return null;
+    return Number.isFinite(amount) ? { resource, amount } : null;
+  };
+  const gives = read("give");
+  const gets = read("get");
+  return gives && gets ? { ok: true, gives, gets } : undefined;
+}
+
+function isAtWar(state: GameState, nation: NationState): boolean {
+  for (const [peerId, edge] of Object.entries(nation.relations)) {
+    if (edge.stance === "DECLARED_WAR" && state.nations[peerId]?.alive) return true;
   }
   return false;
 }
@@ -265,6 +288,16 @@ function areAtWar(state: GameState, aId: NationId, bId: NationId): boolean {
   const b = state.nations[bId];
   if (!a || !b) return false;
   return a.relations[bId]?.stance === "DECLARED_WAR" || b.relations[aId]?.stance === "DECLARED_WAR";
+}
+
+/**
+ * For events in which an AI country chooses peace. If it is fighting the player, the choice only becomes an
+ * offer to them, because no event may end the player's war for them. Returns true when it did.
+ */
+function asksPlayerForPeace(state: GameState, deciderId: NationId, otherId: NationId): boolean {
+  if (otherId !== state.playerNationId || !areHostileOrAtWar(state, deciderId, otherId)) return false;
+  offerCeasefireToPlayer(state, deciderId, "RETAIN_GAINS");
+  return true;
 }
 
 function maxThreatAgainst(nation: NationState): number {
@@ -478,6 +511,8 @@ interface EventTemplate {
   readonly durationDays: number;
   readonly globalOnceKey?: (nation: NationState, ctx: EventContext) => string | undefined;
   readonly countryCooldownDays?: number;
+  /** What happens when the player never answers. The first option if left out. */
+  readonly ignoredOptionId?: string;
   /** Baseline daily firing probability when live predicate is met (boosted 2.5x for human player). */
   readonly baseDailyProb?: number;
   /** Returns candidate nation IDs and optional context for daily live predicate scan. */
@@ -502,7 +537,7 @@ function getEvaluatedPoliticalNations(state: GameState): NationState[] {
       id === state.playerNationId ||
       n.isMajor ||
       n.gdpB >= 450 ||
-      isAtWar(n) ||
+      isAtWar(state, n) ||
       Object.keys(n.occupations).length > 0
     ) {
       result.push(n);
@@ -597,7 +632,7 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
           if (usa.activeResearch) {
             usa.activeResearch.progressRD += 35;
           } else {
-            usa.dailyRD += 3;
+            addNationModifier(state, usa, "RD", 3, SURGE_EFFECT_DAYS);
           }
           state.worldFlags["usa_2024_mandate"] = "PACIFIC_HAWK_PIVOT";
           adjustGlobalEscalation(state, 8);
@@ -639,11 +674,11 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
         apply: (state, usa) => {
           usa.politicalPower = clamp(usa.politicalPower + 25, 0, 500);
           usa.inflation = Math.max(0.005, usa.inflation - 0.006);
-          usa.gdpGrowthAnnual = clamp(usa.gdpGrowthAnnual + 0.005, -0.15, 0.15);
-          usa.resourceSupply.ENG += 18;
+          addNationModifier(state, usa, "GROWTH", 0.005, GROWTH_EFFECT_DAYS);
+          addNationModifier(state, usa, "ENG_INCOME", 18);
           usa.stockpile.ENG = Math.min(usa.stockpileCap.ENG, usa.stockpile.ENG + 40);
           usa.credibility = clamp(usa.credibility - 0.08, 0.2, 1.2);
-          state.spotPrices.ENG = Math.max(35, Math.round(state.spotPrices.ENG * 0.86 * 10) / 10);
+          shockSpotPrice(state, "ENG", 0.86);
           state.worldFlags["usa_2024_mandate"] = "TRANSACTIONAL_DEALMAKING";
 
           scheduleDelayedEvent(state, 12, "EVT_EASTERN_EUROPE_24HR_PEACE_PLAN", "USA");
@@ -821,8 +856,8 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
           usa.treasuryB += 45;
           usa.baseTariff = 0.5;
           usa.inflation = clamp(usa.inflation + 0.011, 0, 0.5);
-          state.spotPrices.CHIP = Math.round(state.spotPrices.CHIP * 1.18 * 10) / 10;
-          state.spotPrices.MIN = Math.round(state.spotPrices.MIN * 1.12 * 10) / 10;
+          shockSpotPrice(state, "CHIP", 1.18);
+          shockSpotPrice(state, "MIN", 1.12);
           state.worldFlags["usa_tariff_blitz"] = "MAXIMUM";
           adjustGlobalEscalation(state, 6);
 
@@ -846,7 +881,7 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
               ePeer.stance = "RIVAL_TARIFFED";
             }
             adjustBilateral(state, "USA", peerId, peerId === "CHN" ? -26 : -18, peerId === "CHN" ? 15 : 6);
-            peer.gdpGrowthAnnual = clamp(peer.gdpGrowthAnnual - (peerId === "CHN" ? 0.007 : 0.004), -0.15, 0.15);
+            addNationModifier(state, peer, "GROWTH", -(peerId === "CHN" ? 0.007 : 0.004), GROWTH_EFFECT_DAYS);
           }
 
           for (const responderId of ["CHN", "DEU", state.playerNationId]) {
@@ -883,7 +918,7 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
 
           const chn = state.nations["CHN"];
           if (chn && chn.alive) {
-            chn.gdpGrowthAnnual = clamp(chn.gdpGrowthAnnual - 0.008, -0.15, 0.15);
+            addNationModifier(state, chn, "GROWTH", -0.008, GROWTH_EFFECT_DAYS);
             const eUS = getOrCreateEdge(usa, "CHN");
             const eCN = getOrCreateEdge(chn, "USA");
             eUS.tariffExtra = clamp(eUS.tariffExtra + 0.45, 0, 1);
@@ -913,7 +948,7 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
           usa.politicalPower = clamp(usa.politicalPower - 15, 0, 500);
           usa.approval = clamp(usa.approval - 5, 0, 100);
           usa.inflation = Math.max(0.005, usa.inflation - 0.004);
-          usa.gdpGrowthAnnual = clamp(usa.gdpGrowthAnnual + 0.004, -0.15, 0.15);
+          addNationModifier(state, usa, "GROWTH", 0.004, GROWTH_EFFECT_DAYS);
           usa.treasuryB += 25;
           usa.baseTariff = 0.1;
           state.worldFlags["usa_tariff_blitz"] = "PAUSED";
@@ -1031,7 +1066,7 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
           const cost = Math.min(34, Math.max(8, Math.round(nation.gdpB * 0.012)));
           nation.treasuryB -= Math.round(cost * 0.4);
           nation.debtB += Math.round(cost * 0.6);
-          nation.gdpGrowthAnnual = clamp(nation.gdpGrowthAnnual + 0.006, -0.15, 0.15);
+          addNationModifier(state, nation, "GROWTH", 0.006, GROWTH_EFFECT_DAYS);
           nation.stability = clamp(nation.stability + 4, 0, 100);
           nation.economicDoctrine = "STATE_INDUSTRIAL_POLICY";
 
@@ -1450,7 +1485,7 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
             ukr.stockpile.ENG = Math.min(ukr.stockpileCap.ENG, ukr.stockpile.ENG + 25);
             ukr.stockpile.MIN = Math.min(ukr.stockpileCap.MIN, ukr.stockpile.MIN + 25);
             ukr.stockpile.CHIP = Math.min(ukr.stockpileCap.CHIP, ukr.stockpile.CHIP + 25);
-            ukr.dailyMilIC = Math.round((ukr.dailyMilIC + 4) * 100) / 100;
+            addNationModifier(state, ukr, "MIL_IC", 4, SURGE_EFFECT_DAYS);
             ukr.manpowerPoolK += 35;
             ukr.warSupport = clamp(ukr.warSupport + 0.12, 0.05, 1);
             getOrCreateEdge(usa, "UKR").advisorTier = 3;
@@ -1524,6 +1559,7 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
     durationDays: 5,
     baseDailyProb: 0.14,
     globalOnceKey: () => "EVT_KYIV_EXISTENTIAL_DILEMMA",
+    ignoredOptionId: "OPT_TOTAL_MOBILIZATION_EUROPEAN_BACKSTOP",
     scanCandidates: (state) => {
       const ukr = state.nations["UKR"];
       if (
@@ -1565,6 +1601,15 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
               : 10,
         apply: (state, ukr) => {
           const rus = state.nations["RUS"];
+          if (!areAtFullWar(state, "RUS", "UKR") && asksPlayerForPeace(state, "UKR", "RUS")) {
+            pushNewsWire(
+              state,
+              "WIRE",
+              "EASTERN FRONT: Kyiv offers Moscow a ceasefire along the current front line.",
+              "UKR",
+            );
+            return;
+          }
           ukr.warExhaustion = clamp(ukr.warExhaustion - 25, 0, 100);
           ukr.stability = clamp(ukr.stability + 12, 0, 100);
           ukr.treasuryB += 30;
@@ -1650,7 +1695,7 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
           ukr.stockpile.ENG = Math.min(ukr.stockpileCap.ENG, ukr.stockpile.ENG + 20);
           ukr.stockpile.MIN = Math.min(ukr.stockpileCap.MIN, ukr.stockpile.MIN + 25);
           ukr.stockpile.CHIP = Math.min(ukr.stockpileCap.CHIP, ukr.stockpile.CHIP + 20);
-          ukr.dailyMilIC = Math.round((ukr.dailyMilIC + 4.5) * 100) / 100;
+          addNationModifier(state, ukr, "MIL_IC", 4.5, SURGE_EFFECT_DAYS);
           ukr.approval = clamp(ukr.approval - 8, 0, 100);
           ukr.warExhaustion = clamp(ukr.warExhaustion + 8, 0, 100);
           ukr.warSupport = clamp(ukr.warSupport + 0.1, 0.05, 1);
@@ -1703,7 +1748,13 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
 
           const rus = state.nations["RUS"];
           if (rus && rus.alive) {
-            rus.resourceSupply.ENG = Math.max(5, Math.round(rus.resourceSupply.ENG * 0.82));
+            addNationModifier(
+              state,
+              rus,
+              "ENG_INCOME",
+              -Math.round(rus.resourceSupply.ENG * 0.18),
+              SURGE_EFFECT_DAYS,
+            );
             rus.stability = clamp(rus.stability - 7, 0, 100);
 
             let hitUnits = 0;
@@ -1774,7 +1825,7 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
       ) {
         return [];
       }
-      const usaDistracted = Boolean(usa && isAtWar(usa));
+      const usaDistracted = Boolean(usa && isAtWar(state, usa));
       const westernFractured = state.natoCohesion <= 62;
       const highTensionWindow =
         state.globalEscalation >= 42 ||
@@ -1811,7 +1862,7 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
         apply: (state, chn) => {
           chn.politicalPower = clamp(chn.politicalPower + 25, 0, 500);
           chn.approval = clamp(chn.approval + 7, 0, 100);
-          state.spotPrices.CHIP = Math.round(state.spotPrices.CHIP * 1.45 * 10) / 10;
+          shockSpotPrice(state, "CHIP", 1.45);
           state.worldFlags["taiwan_crisis_mode"] = "QUARANTINE";
 
           const strait = state.chokepoints["TAIWAN_STRAIT"];
@@ -1819,8 +1870,9 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
 
           const twn = state.nations["TWN"];
           if (twn && twn.alive) {
+            twn.stockpile.ENG = 0;
             twn.resourceShortage.ENG = Math.max(twn.resourceShortage.ENG, 0.45);
-            twn.gdpGrowthAnnual = clamp(twn.gdpGrowthAnnual - 0.025, -0.2, 0.15);
+            addNationModifier(state, twn, "GROWTH", -0.025, GROWTH_EFFECT_DAYS);
             adjustBilateral(state, "CHN", "TWN", -40, 35, "PROXY_HOSTILITY");
           }
 
@@ -1860,7 +1912,7 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
         aiWeight: () => 22,
         apply: (state, chn) => {
           if (chn.mobilizationTier < 2) chn.mobilizationTier = 2;
-          state.spotPrices.CHIP = Math.round(state.spotPrices.CHIP * 1.65 * 10) / 10;
+          shockSpotPrice(state, "CHIP", 1.65);
           const canEscalateFullWar = checkEscalateToTotalWar(state, "CHN", "TWN").ok;
           state.worldFlags["taiwan_crisis_mode"] = canEscalateFullWar ? "INVASION" : "QUARANTINE";
 
@@ -1927,7 +1979,7 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
         aiWeight: () => 23,
         apply: (state, chn) => {
           chn.treasuryB -= 20;
-          chn.resourceSupply.CHIP += 12;
+          addNationModifier(state, chn, "CHIP_INCOME", 12);
           chn.regimeCohesion = clamp(chn.regimeCohesion - 5, 0, 100);
           if (chn.activeResearch) {
             chn.activeResearch.progressRD += 45;
@@ -1940,7 +1992,11 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
           state.worldFlags["taiwan_crisis_mode"] = "DEFERRED";
 
           const twn = state.nations["TWN"];
-          if (twn && twn.alive && !areAtFullWar(state, "CHN", "TWN")) {
+          if (
+            twn?.alive &&
+            !areAtFullWar(state, "CHN", "TWN") &&
+            !asksPlayerForPeace(state, "CHN", "TWN")
+          ) {
             const truceTick = state.tick + 180 * 8;
             const eCT = getOrCreateEdge(chn, "TWN");
             const eTC = getOrCreateEdge(twn, "CHN");
@@ -2044,7 +2100,7 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
           apply: (s, actor) => {
             actor.credibility = clamp(actor.credibility + 0.2, 0.2, 1.2);
             actor.stockpile.ENG = Math.min(actor.stockpileCap.ENG, actor.stockpile.ENG + 15);
-            actor.dailyMilIC = Math.round((actor.dailyMilIC + 1.5) * 100) / 100;
+            addNationModifier(s, actor, "MIL_IC", 1.5, SURGE_EFFECT_DAYS);
             for (const unit of Object.values(s.units)) {
               if (unit.nationId !== actor.id) continue;
               const bp = UNIT_BLUEPRINTS[unit.type];
@@ -2061,7 +2117,7 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
             if (strait) {
               strait.disruption = Math.max(0.15, strait.disruption - 0.25);
             }
-            s.spotPrices.CHIP = Math.max(10, Math.round(s.spotPrices.CHIP * 0.86 * 10) / 10);
+            shockSpotPrice(s, "CHIP", 0.86);
 
             if (s.nations["TWN"]?.alive && actor.id !== "TWN") {
               const partnerStance: DiploStance =
@@ -2113,7 +2169,7 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
                 Math.round(Math.max(40, chn.treasuryB) * (1 - chn.protectedReserveRatio) * 0.45),
               );
               chn.treasuryB = Math.max(0, chn.treasuryB - exposedHit);
-              chn.gdpGrowthAnnual = clamp(chn.gdpGrowthAnnual - 0.022, -0.2, 0.15);
+              addNationModifier(s, chn, "GROWTH", -0.022, GROWTH_EFFECT_DAYS);
               adjustBilateral(s, actor.id, "CHN", -40, 28, "SANCTIONED_EMBARGOED");
             }
 
@@ -2148,11 +2204,16 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
           ],
           aiWeight: () => 20,
           apply: (s, actor) => {
-            actor.resourceSupply.CHIP += 14;
+            addNationModifier(s, actor, "CHIP_INCOME", 14);
             actor.stockpile.CHIP = Math.min(actor.stockpileCap.CHIP, actor.stockpile.CHIP + 18);
             actor.credibility = clamp(actor.credibility - 0.16, 0.2, 1.2);
 
-            if (actor.id === "TWN" && s.nations["CHN"]?.alive && !areAtFullWar(s, "TWN", "CHN")) {
+            if (
+              actor.id === "TWN" &&
+              s.nations["CHN"]?.alive &&
+              !areAtFullWar(s, "TWN", "CHN") &&
+              !asksPlayerForPeace(s, "TWN", "CHN")
+            ) {
               const truceTick = s.tick + 180 * 8;
               const eTC = getOrCreateEdge(actor, "CHN");
               const eCT = getOrCreateEdge(s.nations["CHN"], "TWN");
@@ -2274,7 +2335,7 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
               if (hormuz) {
                 hormuz.disruption = Math.max(0.15, hormuz.disruption - 0.35);
               }
-              state.spotPrices.ENG = Math.max(40, Math.round(state.spotPrices.ENG * 0.76 * 10) / 10);
+              shockSpotPrice(state, "ENG", 0.76);
               if (hormuz && hormuz.disruption <= 0.35) {
                 state.worldFlags["hormuz_closed"] = false;
               }
@@ -2307,7 +2368,7 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
               actor.resourceShortage.ENG = clamp(actor.resourceShortage.ENG * 0.5, 0, 1);
               actor.inflation = Math.max(0.005, actor.inflation - 0.006);
               actor.approval = clamp(actor.approval + 5, 0, 100);
-              state.spotPrices.ENG = Math.max(40, Math.round(state.spotPrices.ENG * 0.86 * 10) / 10);
+              shockSpotPrice(state, "ENG", 0.86);
 
               pushNewsWire(
                 state,
@@ -2385,7 +2446,7 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
             irn.politicalPower = clamp(irn.politicalPower + 30, 0, 500);
             irn.regimeCohesion = clamp(irn.regimeCohesion + 10, 0, 100);
             state.worldFlags["hormuz_closed"] = true;
-            state.spotPrices.ENG = Math.round(state.spotPrices.ENG * 1.65 * 10) / 10;
+            shockSpotPrice(state, "ENG", 1.65);
 
             const hormuz = state.chokepoints["HORMUZ"];
             syncChokepointDisruptor(hormuz, "IRN", true);
@@ -2435,7 +2496,7 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
           apply: (state, irn) => {
             irn.politicalPower = clamp(irn.politicalPower + 15, 0, 500);
             irn.treasuryB += 14;
-            state.spotPrices.ENG = Math.round(state.spotPrices.ENG * 1.25 * 10) / 10;
+            shockSpotPrice(state, "ENG", 1.25);
             const bab = state.chokepoints["BAB_EL_MANDEB"];
             syncChokepointDisruptor(bab, "IRN", true);
             addWorldInfamyAndOpinionShift(state, "IRN", 10, -12, {
@@ -2472,7 +2533,11 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
 
             for (const peerId of ["USA", "ISR", "GBR"]) {
               const peer = state.nations[peerId];
-              if (peer?.alive && areInHostilities(state, "IRN", peerId)) {
+              if (
+                peer?.alive &&
+                areInHostilities(state, "IRN", peerId) &&
+                !asksPlayerForPeace(state, "IRN", peerId)
+              ) {
                 const truceTick = state.tick + 180 * 8;
                 const e1 = getOrCreateEdge(irn, peerId);
                 const e2 = getOrCreateEdge(peer, "IRN");
@@ -2591,7 +2656,7 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
             apply: (state, actor) => {
               actor.treasuryB -= 26;
               actor.inflation = clamp(actor.inflation + 0.003, 0, 0.5);
-              actor.resourceSupply.MIN += 14;
+              addNationModifier(state, actor, "MIN_INCOME", 14);
               actor.resourceShortage.MIN = clamp(actor.resourceShortage.MIN * 0.4, 0, 1);
 
               pushNewsWire(
@@ -2615,7 +2680,7 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
               actor.stockpile.MIN = Math.min(actor.stockpileCap.MIN, actor.stockpile.MIN + 24);
               actor.stockpile.CHIP = Math.min(actor.stockpileCap.CHIP, actor.stockpile.CHIP + 10);
               actor.approval = clamp(actor.approval - 6, 0, 100);
-              actor.gdpGrowthAnnual = clamp(actor.gdpGrowthAnnual - 0.004, -0.15, 0.15);
+              addNationModifier(state, actor, "GROWTH", -0.004, GROWTH_EFFECT_DAYS);
 
               pushNewsWire(
                 state,
@@ -2667,9 +2732,9 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
           apply: (state, chn) => {
             chn.politicalPower = clamp(chn.politicalPower + 30, 0, 500);
             chn.stockpile.MIN = Math.min(chn.stockpileCap.MIN, chn.stockpile.MIN + 35);
-            chn.gdpGrowthAnnual = clamp(chn.gdpGrowthAnnual - 0.003, -0.15, 0.15);
-            state.spotPrices.MIN = Math.round(state.spotPrices.MIN * 1.55 * 10) / 10;
-            state.spotPrices.CHIP = Math.round(state.spotPrices.CHIP * 1.2 * 10) / 10;
+            addNationModifier(state, chn, "GROWTH", -0.003, GROWTH_EFFECT_DAYS);
+            shockSpotPrice(state, "MIN", 1.55);
+            shockSpotPrice(state, "CHIP", 1.2);
             state.worldFlags["rare_earth_embargo"] = true;
             adjustGlobalEscalation(state, 8);
 
@@ -2707,7 +2772,7 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
           aiWeight: () => 30,
           apply: (state, chn) => {
             chn.politicalPower = clamp(chn.politicalPower + 18, 0, 500);
-            state.spotPrices.MIN = Math.round(state.spotPrices.MIN * 1.22 * 10) / 10;
+            shockSpotPrice(state, "MIN", 1.22);
             state.worldFlags["rare_earth_embargo"] = true;
 
             const usa = state.nations["USA"];
@@ -2742,7 +2807,7 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
           aiWeight: () => 10,
           apply: (state, chn) => {
             chn.treasuryB += 18;
-            state.spotPrices.MIN = Math.max(10, Math.round(state.spotPrices.MIN * 0.94 * 10) / 10);
+            shockSpotPrice(state, "MIN", 0.94);
 
             pushNewsWire(
               state,
@@ -2797,7 +2862,7 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
           { text: "Units Reloaded & Cyber Max", tone: "positive" },
           { text: "Rivals Alarmed", tone: "negative" },
         ],
-        aiWeight: (_s, nation) => (isAtWar(nation) || nation.foreignDoctrine === "FORWARD_DETERRENCE" ? 50 : 35),
+        aiWeight: (state, nation) => (isAtWar(state, nation) || nation.foreignDoctrine === "FORWARD_DETERRENCE" ? 50 : 35),
         apply: (state, nation) => {
           nation.cyberBandwidth = 100;
           nation.firewallImmunityUntilTick = state.tick + 120;
@@ -2839,13 +2904,14 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
         ],
         aiWeight: () => 45,
         apply: (state, nation) => {
+          for (const city of Object.values(state.cities)) {
+            if (city.controllerId === nation.id) city.baseGdpB *= 1.06;
+          }
           nation.gdpB = Math.round(nation.gdpB * 1.06 * 10) / 10;
-          nation.gdpGrowthAnnual = clamp(nation.gdpGrowthAnnual + 0.018, -0.15, 0.22);
+          addNationModifier(state, nation, "GROWTH", 0.018, GROWTH_EFFECT_DAYS);
           nation.inflation = Math.max(0.005, nation.inflation - 0.008);
           nation.treasuryB += 60;
           nation.approval = clamp(nation.approval - 3, 0, 100);
-          nation.resourceDemand.ENG = Math.max(1, Math.round(nation.resourceDemand.ENG * 1.15));
-          nation.resourceDemand.CHIP = Math.max(1, Math.round(nation.resourceDemand.CHIP * 1.15));
           state.worldFlags["agi_breakthrough_nation"] = nation.id;
 
           pushNewsWire(
@@ -2867,8 +2933,8 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
         aiWeight: () => 20,
         apply: (state, nation) => {
           nation.politicalPower = clamp(nation.politicalPower + 45, 0, 500);
-          nation.gdpGrowthAnnual = clamp(nation.gdpGrowthAnnual + 0.009, -0.15, 0.2);
-          state.spotPrices.CHIP = Math.round(state.spotPrices.CHIP * 1.2 * 10) / 10;
+          addNationModifier(state, nation, "GROWTH", 0.009, GROWTH_EFFECT_DAYS);
+          shockSpotPrice(state, "CHIP", 1.2);
           state.worldFlags["agi_open_weights"] = true;
 
           for (const peer of Object.values(state.nations)) {
@@ -2949,12 +3015,12 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
           nation.taxRate = clamp(nation.taxRate + 0.03, 0.1, 0.5);
           nation.socialSpendShare = clamp(nation.socialSpendShare - 0.03, 0.05, 0.3);
           nation.interestRate = clamp(nation.interestRate + 0.015, 0, 0.15);
-          nation.effectiveYield = Math.max(0.01, nation.effectiveYield - 0.012);
+          addNationModifier(state, nation, "BOND_YIELD", -0.012, GROWTH_EFFECT_DAYS);
           nation.inflation = Math.max(0.005, nation.inflation - 0.011);
           nation.debtB = Math.max(0, nation.debtB - Math.min(45, Math.round(nation.gdpB * 0.03)));
           nation.approval = clamp(nation.approval - 14, 0, 100);
           nation.stability = clamp(nation.stability - 10, 0, 100);
-          nation.gdpGrowthAnnual = clamp(nation.gdpGrowthAnnual - 0.009, -0.2, 0.15);
+          addNationModifier(state, nation, "GROWTH", -0.009, GROWTH_EFFECT_DAYS);
 
           pushNewsWire(
             state,
@@ -2972,13 +3038,14 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
           { text: "+Instant Cash", tone: "positive" },
           { text: "+2.4% Inflation · Downgrade", tone: "negative" },
         ],
-        aiWeight: (_s, nation) => (isAtWar(nation) ? 55 : 25),
+        aiWeight: (state, nation) => (isAtWar(state, nation) ? 55 : 25),
         apply: (state, nation) => {
           const monetized = Math.max(20, Math.min(120, Math.round(nation.gdpB * 0.04)));
           nation.treasuryB += Math.round(monetized * 0.5);
           nation.debtB = Math.max(0, nation.debtB - Math.round(monetized * 0.5));
           nation.inflation = clamp(nation.inflation + 0.024, 0, 0.5);
           nation.creditRating = downgradeCreditRating(nation.creditRating);
+          addNationModifier(state, nation, "CREDIT_NOTCHES", 1, GROWTH_EFFECT_DAYS);
           nation.reserveCurrencyMod = Math.max(0.8, nation.reserveCurrencyMod - 0.15);
 
           pushNewsWire(
@@ -2997,12 +3064,12 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
           { text: "-0.9% Defense · +3% Approval", tone: "positive" },
           { text: "Build Queue Cleared", tone: "negative" },
         ],
-        aiWeight: (_s, nation) => (isAtWar(nation) ? 5 : 30),
+        aiWeight: (state, nation) => (isAtWar(state, nation) ? 5 : 30),
         apply: (state, nation) => {
           nation.milSpendShare = clamp(nation.milSpendShare - 0.009, 0.01, 0.35);
           nation.productionQueue = [];
           nation.debtB = Math.max(0, nation.debtB - Math.min(35, Math.round(nation.gdpB * 0.02)));
-          nation.effectiveYield = Math.max(0.01, nation.effectiveYield - 0.008);
+          addNationModifier(state, nation, "BOND_YIELD", -0.008, GROWTH_EFFECT_DAYS);
           nation.approval = clamp(nation.approval + 3, 0, 100);
           nation.regimeCohesion = clamp(nation.regimeCohesion - 12, 0, 100);
           nation.credibility = clamp(nation.credibility - 0.12, 0.2, 1.2);
@@ -3033,7 +3100,7 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
       for (const nation of getEvaluatedPoliticalNations(state)) {
         if (daysSinceCountryFired(state, nation.id, "EVT_ANTIWAR_CONSCRIPTION_PROTESTS") < 45) continue;
         if (
-          isAtWar(nation) &&
+          isAtWar(state, nation) &&
           (nation.warExhaustion >= 22 ||
             nation.manpowerPoolK < 40 ||
             (nation.mobilizationTier >= 2 && nation.approval <= 56))
@@ -3043,9 +3110,9 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
       }
       return out;
     },
-    canFire: (_state, nation) =>
+    canFire: (state, nation) =>
       nation.alive &&
-      isAtWar(nation) &&
+      isAtWar(state, nation) &&
       (nation.warExhaustion >= 20 ||
         nation.manpowerPoolK < 45 ||
         (nation.mobilizationTier >= 2 && nation.approval <= 58)),
@@ -3143,19 +3210,18 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
     category: "MILITARY",
     urgency: "MAJOR",
     durationDays: 5,
-    countryCooldownDays: 40,
+    countryCooldownDays: 120,
     baseDailyProb: 0.085,
     scanCandidates: (state) => {
       const out: Array<{ nationId: NationId; ctx: EventContext }> = [];
       for (const nation of getEvaluatedPoliticalNations(state)) {
-        if (daysSinceCountryFired(state, nation.id, "EVT_PARTISAN_OCCUPATION_UPRISING") < 40) continue;
+        if (daysSinceCountryFired(state, nation.id, "EVT_PARTISAN_OCCUPATION_UPRISING") < 120) continue;
         let worstOccupiedId: NationId | undefined;
         let worstScore = 0;
 
         for (const [occId, rec] of Object.entries(nation.occupations)) {
-          const score = rec.resistance + rec.highResistanceDays * 3;
-          if ((rec.resistance >= 28 || rec.highResistanceDays >= 3) && score > worstScore) {
-            worstScore = score;
+          if (rec.resistance >= PARTISAN_EVENT_RESISTANCE && rec.resistance > worstScore) {
+            worstScore = rec.resistance;
             worstOccupiedId = occId;
           }
         }
@@ -3169,7 +3235,7 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
       if (!nation.alive) return false;
       const occId = String(ctx["occupiedId"] ?? "");
       const rec: OccupationRecord | undefined = nation.occupations[occId];
-      return Boolean(rec && (rec.resistance >= 24 || rec.highResistanceDays >= 2));
+      return Boolean(rec && rec.resistance >= PARTISAN_EVENT_RESISTANCE);
     },
     buildHeader: (state, _nation, ctx) => {
       const occId = String(ctx["occupiedId"] ?? "");
@@ -3186,7 +3252,7 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
         label: "Send Garrison Sweep",
         subtext: "Deploy security troops to secure rail supply lines.",
         badges: [
-          { text: "-24% Resistance", tone: "positive" },
+          { text: "-5% Resistance", tone: "positive" },
           { text: "-$14B · -25K Troops", tone: "negative" },
         ],
         aiWeight: () => 50,
@@ -3195,10 +3261,9 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
           const rec = nation.occupations[occId];
           if (rec) {
             rec.law = "MARTIAL_LAW";
-            rec.resistance = clamp(rec.resistance - 24, 0, 100);
-            rec.compliance = clamp(rec.compliance - 10, 0, 100);
             rec.highResistanceDays = 0;
           }
+          adjustOccupationResistance(state, nation.id, occId, -5);
           nation.manpowerPoolK = Math.max(0, nation.manpowerPoolK - 25);
           nation.treasuryB -= 14;
           adjustGlobalEscalation(state, 4);
@@ -3217,7 +3282,7 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
         label: "Grant Local Autonomy",
         subtext: "Fund local repairs and ease occupation rule.",
         badges: [
-          { text: "-16% Resistance", tone: "positive" },
+          { text: "-4% Resistance", tone: "positive" },
           { text: "-$18B Funds", tone: "negative" },
         ],
         aiWeight: () => 30,
@@ -3226,10 +3291,9 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
           const rec = nation.occupations[occId];
           if (rec) {
             rec.law = "LOCAL_AUTONOMY";
-            rec.compliance = clamp(rec.compliance + 18, 0, 100);
-            rec.resistance = clamp(rec.resistance - 16, 0, 100);
             rec.highResistanceDays = 0;
           }
+          adjustOccupationResistance(state, nation.id, occId, -4);
           nation.politicalPower = clamp(nation.politicalPower - 20, 0, 500);
           nation.treasuryB -= 18;
 
@@ -3255,7 +3319,6 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
           const occId = String(ctx["occupiedId"] ?? "");
           const rec = nation.occupations[occId];
           if (rec) {
-            rec.resistance = clamp(rec.resistance - 10, 0, 100);
             rec.highResistanceDays = 0;
           }
 
@@ -3307,18 +3370,18 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
         if (
           nation.stability <= 44 ||
           nation.regimeCohesion <= 48 ||
-          (isAtWar(nation) && nation.stability <= 52 && nation.approval <= 38)
+          (isAtWar(state, nation) && nation.stability <= 52 && nation.approval <= 38)
         ) {
           out.push({ nationId: nation.id, ctx: {} });
         }
       }
       return out;
     },
-    canFire: (_state, nation) =>
+    canFire: (state, nation) =>
       nation.alive &&
       (nation.stability <= 46 ||
         nation.regimeCohesion <= 50 ||
-        (isAtWar(nation) && nation.stability <= 54 && nation.approval <= 40)),
+        (isAtWar(state, nation) && nation.stability <= 54 && nation.approval <= 40)),
     buildHeader: (_state, nation) => ({
       title: "Tanks at the Palace",
       description: `Renegade armored columns surround ministries in ${nation.name} and demand the cabinet resign.`,
@@ -3432,7 +3495,7 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
         if (!scheduledDue && !snapConfidenceDue) continue;
 
         // Quietly cycle minor peaceful AI democracies so they don't flood global wire
-        if (id !== state.playerNationId && !nation.isMajor && nation.gdpB < 450 && !isAtWar(nation)) {
+        if (id !== state.playerNationId && !nation.isMajor && nation.gdpB < 450 && !isAtWar(state, nation)) {
           nation.nextElectionDay = state.day + (nation.regimeType === "HYBRID_POPULIST" ? 1825 : 1460);
           nation.politicalPower = clamp(nation.politicalPower + 20, 0, 500);
           continue;
@@ -3448,7 +3511,7 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
       (nation.regimeType === "LIBERAL_DEMOCRACY" || nation.regimeType === "HYBRID_POPULIST") &&
       (state.day >= nation.nextElectionDay || Boolean(ctx["snapVote"])),
     buildHeader: (state, nation) => {
-      const atWar = isAtWar(nation);
+      const atWar = isAtWar(state, nation);
       const highInflation = nation.inflation > 0.045;
       const highExhaustion = atWar && nation.warExhaustion >= 35;
       const highSecurityFear = state.globalEscalation >= 45 || maxThreatAgainst(nation) >= 45;
@@ -3608,7 +3671,7 @@ function buildActivePopupForPlayer(
     urgency: template.urgency,
     createdDay: state.day,
     expiresDay: state.day + template.durationDays,
-    defaultOptionId: firstUnlocked ? firstUnlocked.id : "",
+    defaultOptionId: template.ignoredOptionId ?? firstUnlocked?.id ?? "",
     options: previews,
     ...(Object.keys(ctx).length > 0 ? { context: { ...ctx } } : {}),
   };
@@ -3819,15 +3882,12 @@ function applyPopupOptionResolution(state: GameState, popup: ActivePopupEvent, o
   if (popup.eventId === "DIPLO_PROPOSAL_PACT") {
     const senderId = String(popup.counterpartyId ?? popup.context?.["senderId"] ?? "");
     const sender = state.nations[senderId];
-    const rawRes = String(popup.context?.["resource"] ?? "ENG");
-    const chosenRes: ResourceKey =
-      rawRes === "MIN" || rawRes === "CHIP" || rawRes === "ENG" ? rawRes : "ENG";
     if (optionId === "ACCEPT_PACT") {
       if (sender && sender.alive && !areHostileOrAtWar(state, nation.id, senderId)) {
         const e1 = getOrCreateEdge(nation, senderId);
         const e2 = getOrCreateEdge(sender, nation.id);
-        e1.resourcePact = chosenRes;
-        e2.resourcePact = chosenRes;
+        const deal = signTradeDeal(state, nation.id, senderId, readOfferedTerms(popup));
+        if (!deal) return true;
         e1.tariffExtra = 0;
         e2.tariffExtra = 0;
         e1.relation = clamp(e1.relation + 14, -100, 100);
@@ -3837,7 +3897,7 @@ function applyPopupOptionResolution(state: GameState, popup: ActivePopupEvent, o
         pushNewsWire(
           state,
           "MARKET",
-          `[DIPLOMACY] ${nation.name} accepts strategic ${chosenRes} trade pact with ${sender.name}.`,
+          `[DIPLOMACY] ${nation.name} signs a trade deal with ${sender.name}: ${describeTradeDeal(deal)}.`,
           nation.id,
         );
       }
@@ -3845,7 +3905,7 @@ function applyPopupOptionResolution(state: GameState, popup: ActivePopupEvent, o
       pushNewsWire(
         state,
         "WIRE",
-        `[DIPLOMACY] ${nation.name} declines ${chosenRes} trade pact proposal from ${sender?.name ?? senderId}.`,
+        `[DIPLOMACY] ${nation.name} declines a trade offer from ${sender?.name ?? senderId}.`,
         nation.id,
       );
     }
@@ -3872,8 +3932,7 @@ function applyPopupOptionResolution(state: GameState, popup: ActivePopupEvent, o
           e2.conflictStartedDay ??= state.day;
           e1.guarantee = false;
           e2.guarantee = false;
-          e1.resourcePact = undefined;
-          e2.resourcePact = undefined;
+          breakTradeDeal(state, nation.id, disruptorId);
         }
         e1.relation = clamp(e1.relation - 22, -100, 100);
         e2.relation = clamp(e2.relation - 22, -100, 100);
@@ -3895,8 +3954,7 @@ function applyPopupOptionResolution(state: GameState, popup: ActivePopupEvent, o
           e2.stance = "SANCTIONED_EMBARGOED";
         }
         e1.tariffExtra = 1;
-        e1.resourcePact = undefined;
-        e2.resourcePact = undefined;
+        breakTradeDeal(state, nation.id, disruptorId);
         e1.guarantee = false;
         e2.guarantee = false;
         e1.relation = clamp(e1.relation - 20, -100, 100);
@@ -4015,6 +4073,10 @@ function applyPopupOptionResolution(state: GameState, popup: ActivePopupEvent, o
     } else {
       nation.approval = clamp(nation.approval - 8, 0, 100);
       nation.credibility = clamp(nation.credibility - 0.12, 0.2, 1.2);
+      // Backing down ends the standoff the ultimatum started, not a conflict that came before it
+      if (!popup.context?.["wasAlreadyHostile"] && areInHostilities(state, nation.id, targetId)) {
+        standDownHostilities(state, nation.id, targetId);
+      }
       addWorldInfamyAndOpinionShift(state, nation.id, -8, 12, {
         scope: "PEACEFUL_DEESCALATION",
         targetId,
@@ -4201,7 +4263,7 @@ export function stepEventsAndPoliticsDaily(state: GameState): void {
     };
     const occupiedRatio = cStats.occupied / Math.max(1, cStats.total);
     const damagedRatio = cStats.damaged / Math.max(1, cStats.total);
-    const atWar = isAtWar(nation);
+    const atWar = isAtWar(state, nation);
 
     // 3. War Exhaustion drift (-0.35/day at peace; +0.18/day base at war, accelerated by homeland occupation)
     if (!atWar) {
@@ -4461,7 +4523,7 @@ export function executeEventOrPoliticsCommand(
       if (cost === undefined) return;
 
       if (!isHuman && nation.politicalPower < cost) return;
-      if (cmd.decree === "NATIONAL_EMERGENCY" && !isHuman && !isAtWar(nation) && nation.stability >= 40) {
+      if (cmd.decree === "NATIONAL_EMERGENCY" && !isHuman && !isAtWar(state, nation) && nation.stability >= 40) {
         return;
       }
 
@@ -4502,7 +4564,7 @@ export function executeEventOrPoliticsCommand(
         if (isHuman || nation.isMajor) {
           pushNewsWire(
             state,
-            isAtWar(nation) ? "CONFLICT" : "WIRE",
+            isAtWar(state, nation) ? "CONFLICT" : "WIRE",
             `RESERVE CALL-UP: ${nation.name} mobilizes 45,000 additional military reservists into active service.`,
             actorId,
           );

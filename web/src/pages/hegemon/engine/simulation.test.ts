@@ -40,16 +40,20 @@ import {
   applyGameCommand,
   computeSidebarMacroPreview,
   createInitialGameState,
-  deleteSaveSlot,
-  listSaveSlots,
-  loadGameFromSlot,
   LocalLoopbackTransport,
-  saveGameToSlot,
   startCampaignForPlayer,
   stepSimulation,
   TICKS_PER_DAY,
 } from "./simulation";
 import { canLandUnitEnterPoint, isPointOnLand } from "./nav";
+import {
+  createMemoryPayloadStore,
+  deleteSaveSlot,
+  listSaveSlots,
+  loadGameFromSlot,
+  saveGameToSlot,
+  setSavePayloadStore,
+} from "./saves";
 import type { HudOverlayState } from "./types";
 import { estimateInterceptProbability, isUnitDetectedBy, spawnUnit } from "./warfare";
 
@@ -103,10 +107,10 @@ function createMockCanvasAndPath2D() {
 }
 
 describe("Hegemon Nov 2024 Grand Strategy Engine & UI", () => {
-  it("initializes 176 sovereign nations, 349 strategic cities, 7 chokepoints, and Nov 2024 wars", () => {
+  it("initializes 176 sovereign nations, 352 strategic cities, 7 chokepoints, and Nov 2024 wars", () => {
     const state = createInitialGameState("USA");
     expect(Object.keys(state.nations).length).toBe(176);
-    expect(Object.keys(state.cities).length).toBe(349);
+    expect(Object.keys(state.cities).length).toBe(352);
     expect(Object.keys(state.chokepoints).length).toBe(7);
     expect(Object.keys(state.units).length).toBeGreaterThan(250);
 
@@ -257,7 +261,7 @@ describe("Hegemon Nov 2024 Grand Strategy Engine & UI", () => {
     expect(haversineKm({ lon: 120, lat: 24 }, { lon: 121.5, lat: 24 })).toBeGreaterThan(100);
   });
 
-  it("renders all 4 tactical Map Modes in Canvas2DMapRenderer and renders all HUD panels cleanly", () => {
+  it("renders every map mode in Canvas2DMapRenderer and renders all HUD panels cleanly", () => {
     const state = startCampaignForPlayer(createInitialGameState("USA"), "USA");
     const canvas = createMockCanvasAndPath2D();
     const renderer = new Canvas2DMapRenderer();
@@ -267,7 +271,7 @@ describe("Hegemon Nov 2024 Grand Strategy Engine & UI", () => {
     const firstUnitId = Object.keys(state.units).find((id) => state.units[id].nationId === "USA")!;
     const firstCityId = Object.keys(state.cities)[0];
 
-    for (const mapMode of ["POLITICAL", "DIPLOMATIC", "SUPPLY", "STRATCOM"] as const) {
+    for (const mapMode of ["POLITICAL", "DIPLOMATIC", "SUPPLY", "STRATCOM", "RESISTANCE", "RESOURCES"] as const) {
       const hud: HudOverlayState = {
         mapMode,
         inspectedNationId: "CHN",
@@ -323,8 +327,8 @@ describe("Hegemon Nov 2024 Grand Strategy Engine & UI", () => {
           onTogglePause: () => {},
           onSetSpeed: () => {},
           onToggleAutoPause: () => {},
-          onSaveGame: () => {},
-          onLoadGame: () => {},
+          onOpenSaveModal: () => {},
+          onOpenLoadModal: () => {},
         }),
       ),
     );
@@ -434,6 +438,9 @@ describe("Hegemon Nov 2024 Grand Strategy Engine & UI", () => {
     // adjusts peacetime border permissions, and never glitches back into war
     const kurskPos = { lon: 36.18, lat: 51.73 };
     const moscowPos = { lon: 37.62, lat: 55.75 };
+    for (const unit of Object.values(state.units)) {
+      if (unit.name.includes("(Kursk)")) delete state.units[unit.id]; // Its garrison is away
+    }
     spawnUnit(state, "UKR", "MECH_ARMOR", kurskPos, "UKR Kursk Vanguard");
     stepFrontlinesAndSupply(state, 6);
 
@@ -965,7 +972,7 @@ describe("Hegemon Nov 2024 Grand Strategy Engine & UI", () => {
     renderer.dispose();
   });
 
-  it("enforces at-sea ship reloads, strict cash city upgrades, occupied World-War nuclear DEFCON, space/cyber ops, and named save slots", () => {
+  it("enforces at-sea ship reloads, strict cash city upgrades, occupied World-War nuclear DEFCON, space/cyber ops, and named save slots", async () => {
     const state = startCampaignForPlayer(createInitialGameState("USA"), "USA");
     const usa = state.nations.USA;
 
@@ -1134,15 +1141,16 @@ describe("Hegemon Nov 2024 Grand Strategy Engine & UI", () => {
         },
       } as Storage,
     });
+    setSavePayloadStore(createMemoryPayloadStore());
     try {
-      expect(saveGameToSlot(state, "slot_2", "Pacific Storm 2025")).toBe(true);
-      expect(saveGameToSlot(state, "slot_4", "Iron Curtain Defense")).toBe(true);
+      expect(await saveGameToSlot(state, "slot_2", "Pacific Storm 2025")).toEqual({ ok: true });
+      expect(await saveGameToSlot(state, "slot_4", "Iron Curtain Defense")).toEqual({ ok: true });
       const slots = listSaveSlots();
       expect(slots[1]?.name).toBe("Pacific Storm 2025");
       expect(slots[3]?.name).toBe("Iron Curtain Defense");
 
-      const loadedSlot2 = loadGameFromSlot("slot_2");
-      expect(loadedSlot2?.playerNationId).toBe("USA");
+      const loadedSlot2 = await loadGameFromSlot("slot_2");
+      expect(loadedSlot2.ok && loadedSlot2.state.playerNationId).toBe("USA");
 
       const saveModalHtml = renderToStaticMarkup(
         createElement(SaveLoadDialog, {
@@ -1150,13 +1158,13 @@ describe("Hegemon Nov 2024 Grand Strategy Engine & UI", () => {
           state,
           onClose: () => {},
           onSaved: () => {},
-          onLoadSlot: () => {},
+          onLoaded: () => {},
         }),
       );
       expect(saveModalHtml).toContain("Pacific Storm 2025");
       expect(saveModalHtml).toContain("Iron Curtain Defense");
 
-      deleteSaveSlot("slot_2");
+      expect(await deleteSaveSlot("slot_2")).toEqual({ ok: true });
       expect(listSaveSlots()[1]).toBeNull();
     } finally {
       if (prevLsDesc) {

@@ -56,6 +56,7 @@ import type {
   UnitId,
   UnitState,
 } from "../engine/types";
+import { drawResistanceOverlay, drawResourceOverlay, resistanceColor } from "./map-mode-overlays";
 
 const DEG2RAD = Math.PI / 180;
 const RAD2DEG = 180 / Math.PI;
@@ -785,7 +786,16 @@ export class Canvas2DMapRenderer implements MapViewportRenderer {
     this.renderCyberEffects(ctx, state, nowMs);
 
     // 9. Units & Movement Vectors
+    const isLandMode =
+      !hud.isLobby && (hud.mapMode === "RESISTANCE" || hud.mapMode === "RESOURCES");
+    ctx.save();
+    if (isLandMode) ctx.globalAlpha = 0.28; // these modes are about the ground, not the armies
     this.renderUnits(ctx, state, hud, nowMs);
+    ctx.restore();
+    if (isLandMode) {
+      const drawOverlay = hud.mapMode === "RESOURCES" ? drawResourceOverlay : drawResistanceOverlay;
+      drawOverlay(ctx, state, this.zoom, (geo) => this.geoToScreen(geo));
+    }
 
     // 10. Ballistic / Hypersonic / Cruise Strikes & Impact Shockwaves
     this.renderStrikesAndImpacts(ctx, state, nowMs);
@@ -939,6 +949,24 @@ export class Canvas2DMapRenderer implements MapViewportRenderer {
     const inHostilitiesWithPlayer =
       !isPlayer && !atWarWithPlayer && this.isInHostilitiesWithPlayer(state, effectiveId);
     const isAlly = !isPlayer && this.isAlliedWithPlayer(state, effectiveId);
+
+    if (!hud.isLobby && (hud.mapMode === "RESISTANCE" || hud.mapMode === "RESOURCES")) {
+      const resistance =
+        hud.mapMode === "RESISTANCE" && effectiveId !== countryId
+          ? nation?.occupations[countryId]?.resistance
+          : undefined;
+      const strokePx = hud.inspectedNationId === countryId || isPlayer ? 1.5 : 0.85;
+      const stroke =
+        hud.inspectedNationId === countryId ? CREAM : isPlayer ? SOVEREIGN_SKY : "#47423c";
+      if (resistance !== undefined) {
+        return { fill: resistanceColor(resistance, 0.5), stroke, strokePx };
+      }
+      return {
+        fill: isPlayer ? "rgba(59, 130, 246, 0.16)" : "rgba(30, 28, 25, 0.88)",
+        stroke,
+        strokePx,
+      };
+    }
 
     if (hud.mapMode === "STRATCOM") {
       let fill = "#111413";
@@ -1217,6 +1245,20 @@ export class Canvas2DMapRenderer implements MapViewportRenderer {
               openedWarClip = true;
             }
 
+            // Plain fills and a thin front keep these two modes readable
+            if (!hud.isLobby && (hud.mapMode === "RESISTANCE" || hud.mapMode === "RESOURCES")) {
+              if (cachedPaths.polyPath) {
+                ctx.fillStyle = this.getHeldLandFill(state, hud, contour.occupierId, cid);
+                ctx.fill(cachedPaths.polyPath);
+              }
+              if (cachedPaths.flPath) {
+                ctx.strokeStyle = CREAM;
+                ctx.lineWidth = 1.2 / scale;
+                ctx.stroke(cachedPaths.flPath);
+              }
+              continue;
+            }
+
             const isPlayerOcc = !hud.isLobby && contour.occupierId === state.playerNationId;
             let occColor = contour.color;
             if (hud.isLobby) {
@@ -1359,7 +1401,10 @@ export class Canvas2DMapRenderer implements MapViewportRenderer {
           ctx.clip(item.polyPath);
           ctx.fillStyle = INK;
           ctx.fill(item.polyPath);
-          ctx.fillStyle = occStyle.fill;
+          ctx.fillStyle =
+            !hud.isLobby && hud.mapMode === "RESISTANCE"
+              ? this.getHeldLandFill(state, hud, item.occupierId, item.hostEntry.geom.id)
+              : occStyle.fill;
           ctx.fill(item.polyPath);
           ctx.strokeStyle = occStyle.stroke;
           ctx.lineWidth = occStyle.strokePx / scale;
@@ -1408,8 +1453,11 @@ export class Canvas2DMapRenderer implements MapViewportRenderer {
           ctx.lineWidth = (occStyle.strokePx * 2 + 2.0) / scale;
           ctx.strokeStyle = INK;
           ctx.stroke(seam.path);
-          ctx.strokeStyle = occStyle.fill;
-          ctx.stroke(seam.path);
+          // The two sides differ in colour in this mode, so there is no shared fill to blend into
+          if (hud.mapMode !== "RESISTANCE") {
+            ctx.strokeStyle = occStyle.fill;
+            ctx.stroke(seam.path);
+          }
           ctx.restore();
 
           ctx.save();
@@ -1826,7 +1874,7 @@ export class Canvas2DMapRenderer implements MapViewportRenderer {
     hud: HudOverlayState,
     nowMs: number,
   ): void {
-    if (hud.mapMode === "SUPPLY") return;
+    if (hud.mapMode === "SUPPLY" || hud.mapMode === "RESISTANCE" || hud.mapMode === "RESOURCES") return;
     const playerId = state.playerNationId;
     const hostileEnemyIds: NationId[] = [];
     for (const nat of Object.values(state.nations)) {
@@ -2058,6 +2106,22 @@ export class Canvas2DMapRenderer implements MapViewportRenderer {
     const path = chains.length > 0 ? this.buildNormalizedGeoPolygonsPath(chains, false) : null;
     this.mutualBorderPathCache.set(pairKey, path);
     return path;
+  }
+
+  /** Colour for part of a country that someone else holds, in the resistance and resource modes. */
+  private getHeldLandFill(
+    state: GameState,
+    hud: HudOverlayState,
+    occupierId: NationId,
+    hostId: NationId,
+  ): string {
+    if (hud.mapMode === "RESISTANCE") {
+      const record = state.nations[occupierId]?.occupations[hostId];
+      return resistanceColor(record?.resistance ?? 0, 0.5);
+    }
+    return occupierId === state.playerNationId
+      ? "rgba(59, 130, 246, 0.16)"
+      : "rgba(240, 231, 214, 0.1)";
   }
 
   private getAnnexedInternalBorderDashColor(
@@ -3577,18 +3641,13 @@ export class Canvas2DMapRenderer implements MapViewportRenderer {
       }
 
       // 3) Fog-of-war detection check LAST (only runs on the handful of on-screen enemy units!)
+      // Friends, and other nations' wars up close, are shown openly. The player's own enemies always need detecting.
+      const isPlayerEnemy = atWarWithPlayer || inHostilitiesWithPlayer;
       const isActiveWarTheaterVisible =
-        !hud.isLobby &&
-        this.zoom >= 1.8 &&
-        !inHostilitiesWithPlayer &&
-        nationsAtWar.has(unit.nationId);
-      if (
-        !isOwn &&
-        !isAlly &&
-        !isVolunteerRecipient &&
-        !isActiveWarTheaterVisible &&
-        !this.unitVisibleFn(state, unit)
-      ) {
+        !hud.isLobby && this.zoom >= 1.8 && nationsAtWar.has(unit.nationId);
+      const isShownOpenly =
+        !isPlayerEnemy && (isAlly || isVolunteerRecipient || isActiveWarTheaterVisible);
+      if (!isOwn && !isShownOpenly && !this.unitVisibleFn(state, unit)) {
         continue;
       }
 
@@ -3686,7 +3745,10 @@ export class Canvas2DMapRenderer implements MapViewportRenderer {
         if (!isAlly && !isVolunteer && !isWarTheater && unit.nationId !== hud.inspectedNationId) {
           continue;
         }
-        if (!isAlly && !isVolunteer && !isWarTheater && !this.unitVisibleFn(state, unit)) {
+        const isShownOpenly =
+          !this.isHostileOrAtWarWithPlayer(state, unit.nationId) &&
+          (isAlly || isVolunteer || isWarTheater);
+        if (!isShownOpenly && !this.unitVisibleFn(state, unit)) {
           continue;
         }
       }
@@ -3994,6 +4056,7 @@ export class Canvas2DMapRenderer implements MapViewportRenderer {
           )
         : true;
       const isOutsideHostilityAoE = checkRangedHostilityZone && !inHostilityAoE;
+      const isOwnExhausted = Boolean(unit.isExhausted) && unit.nationId === state.playerNationId;
 
       const showSpecialTag =
         (isRadarOfflineMoving ||
@@ -4001,7 +4064,7 @@ export class Canvas2DMapRenderer implements MapViewportRenderer {
           isAmphibPenalty ||
           checkRangedHostilityZone) &&
         (isSelected || isHovered || isEngaged || this.zoom >= 2.2);
-      if (showSpecialTag || isSelected || isHovered || this.zoom >= 3.0) {
+      if (showSpecialTag || isOwnExhausted || isSelected || isHovered || this.zoom >= 3.0) {
         const tierSuffix =
           (unit.upgradeTier ?? 1) > 1 ? ` Mk.${unit.upgradeTier}` : "";
         const basePlain = `${UNIT_PLAIN_LABELS[unit.type]}${tierSuffix}`;
@@ -4011,11 +4074,13 @@ export class Canvas2DMapRenderer implements MapViewportRenderer {
             ? "⚓ SEA LIFT"
             : isAmphibPenalty
               ? "⚓ LANDING -45%"
-              : checkRangedHostilityZone
-                ? inHostilityAoE
-                  ? `${basePlain} · IN AOE`
-                  : `${basePlain} · OUTSIDE AOE`
-                : basePlain;
+              : isOwnExhausted
+                ? "EXHAUSTED"
+                : checkRangedHostilityZone
+                  ? inHostilityAoE
+                    ? `${basePlain} · IN AOE`
+                    : `${basePlain} · OUTSIDE AOE`
+                  : basePlain;
         ctx.font = '600 10px "Sofia Sans Condensed", sans-serif';
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
@@ -4027,7 +4092,7 @@ export class Canvas2DMapRenderer implements MapViewportRenderer {
         this.traceRoundedRect(ctx, lx, ly, lw, lh, 3);
         ctx.fillStyle = "rgba(12, 11, 10, 0.9)";
         ctx.fill();
-        if (isRadarOfflineMoving || isAmphibPenalty || isOutsideHostilityAoE) {
+        if (isRadarOfflineMoving || isAmphibPenalty || isOutsideHostilityAoE || isOwnExhausted) {
           ctx.strokeStyle = hexToRgba(isAmphibPenalty ? RED : AMBER, 0.8);
           ctx.lineWidth = 1;
           ctx.stroke();
@@ -4039,7 +4104,7 @@ export class Canvas2DMapRenderer implements MapViewportRenderer {
 
         ctx.fillStyle = isAmphibPenalty
           ? "#ff9b8a"
-          : isRadarOfflineMoving || isOutsideHostilityAoE
+          : isRadarOfflineMoving || isOutsideHostilityAoE || isOwnExhausted
             ? AMBER
             : isSeaLiftTransit || (checkRangedHostilityZone && inHostilityAoE)
               ? TEAL

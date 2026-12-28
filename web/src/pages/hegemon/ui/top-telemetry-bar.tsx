@@ -1,5 +1,5 @@
 import { Download, Pause, Play, Save } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type FocusEvent, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type FocusEvent, type KeyboardEvent } from "react";
 
 import { BackLink } from "@/components/back-link";
 
@@ -23,13 +23,10 @@ export interface TopTelemetryBarProps {
   readonly paused: boolean;
   readonly speed: SimSpeed;
   readonly autoPauseEvents: boolean;
-  readonly hasSavedGame?: boolean;
   readonly onSetMapMode: (mode: MapMode) => void;
   readonly onTogglePause: () => void;
   readonly onSetSpeed: (speed: SimSpeed) => void;
   readonly onToggleAutoPause: () => void;
-  readonly onSaveGame: () => boolean | void;
-  readonly onLoadGame: () => boolean | void;
   readonly onOpenSaveModal?: () => void;
   readonly onOpenLoadModal?: () => void;
   readonly onFocusCapital?: () => void;
@@ -41,6 +38,8 @@ const MAP_MODE_BUTTONS: ReadonlyArray<{ readonly mode: MapMode; readonly label: 
   { mode: "POLITICAL", label: "Map" },
   { mode: "DIPLOMATIC", label: "Relations" },
   { mode: "STRATCOM", label: "Radar" },
+  { mode: "RESISTANCE", label: "Resistance" },
+  { mode: "RESOURCES", label: "Resources" },
 ];
 
 const SPEED_BUTTONS: ReadonlyArray<{ readonly speed: SimSpeed; readonly label: string }> = [
@@ -87,17 +86,35 @@ function formatManpowerK(valK: number): string {
 
 const POSTURE_NAMES = ["Peace", "Ready", "War Econ", "Total War"] as const;
 
+function listEnemies(
+  state: GameState,
+  player: NationState,
+): { warEnemies: NationState[]; conflictEnemies: NationState[] } {
+  const wars: NationState[] = [];
+  const conflicts: NationState[] = [];
+  for (const other of Object.values(state.nations)) {
+    if (!other.alive || other.id === player.id) continue;
+    if (areAtFullWar(state, player.id, other.id)) {
+      wars.push(other);
+    } else if (areInHostilities(state, player.id, other.id)) {
+      conflicts.push(other);
+    }
+  }
+  const rankSort = (a: NationState, b: NationState) =>
+    Number(b.isMajor) - Number(a.isMajor) || b.gdpB - a.gdpB;
+  wars.sort(rankSort);
+  conflicts.sort(rankSort);
+  return { warEnemies: wars, conflictEnemies: conflicts };
+}
+
 export function TopTelemetryBar({
   state,
   mapMode,
   paused,
   speed,
-  hasSavedGame = true,
   onSetMapMode,
   onTogglePause,
   onSetSpeed,
-  onSaveGame,
-  onLoadGame,
   onOpenSaveModal,
   onOpenLoadModal,
   onFocusCapital,
@@ -169,28 +186,9 @@ export function TopTelemetryBar({
     }
   };
 
-  const { warEnemies, conflictEnemies } = useMemo(() => {
-    if (!player) {
-      return { warEnemies: [] as NationState[], conflictEnemies: [] as NationState[] };
-    }
-    const wars: NationState[] = [];
-    const conflicts: NationState[] = [];
-    for (const other of Object.values(state.nations)) {
-      if (!other.alive || other.id === player.id) continue;
-      if (areAtFullWar(state, player.id, other.id)) {
-        wars.push(other);
-      } else if (areInHostilities(state, player.id, other.id)) {
-        conflicts.push(other);
-      }
-    }
-    const rankSort = (a: NationState, b: NationState) =>
-      Number(b.isMajor) - Number(a.isMajor) || b.gdpB - a.gdpB;
-    wars.sort(rankSort);
-    conflicts.sort(rankSort);
-    return { warEnemies: wars, conflictEnemies: conflicts };
-  }, [player, state]);
-
   if (!player) return null;
+
+  const { warEnemies, conflictEnemies } = listEnemies(state, player);
 
   const dateLabel = formatShortDate(state.simTimestampUtcMs);
   const deltaSign = player.dailySurplusB >= 0 ? "+" : "";
@@ -215,7 +213,7 @@ export function TopTelemetryBar({
       {/* Left: Home, Country Name & Unmistakable Active War Badges */}
       <div className="heg-topbar-left">
         <BackLink to="/" className="heg-home-link">
-          Home
+          <span className="heg-home-text">Home</span>
         </BackLink>
 
         <button
@@ -422,14 +420,7 @@ export function TopTelemetryBar({
             className="heg-tool-btn heg-tool-icon"
             aria-label="Save game"
             title="Save game to named slot"
-            onClick={() => {
-              if (onOpenSaveModal) {
-                onOpenSaveModal();
-                return;
-              }
-              const res = onSaveGame();
-              setStatusMessage(res === false ? "Save failed" : `Saved ${dateLabel}`);
-            }}
+            onClick={onOpenSaveModal}
           >
             <Save size={13} aria-hidden="true" />
           </button>
@@ -438,16 +429,7 @@ export function TopTelemetryBar({
             className="heg-tool-btn heg-tool-icon"
             aria-label="Load game"
             title="Load saved campaign slot"
-            aria-disabled={(!hasSavedGame && !onOpenLoadModal) || undefined}
-            onClick={() => {
-              if (onOpenLoadModal) {
-                onOpenLoadModal();
-                return;
-              }
-              if (!hasSavedGame) return;
-              const res = onLoadGame();
-              setStatusMessage(res === false ? "No saved game" : "Game loaded");
-            }}
+            onClick={onOpenLoadModal}
           >
             <Download size={13} aria-hidden="true" />
           </button>

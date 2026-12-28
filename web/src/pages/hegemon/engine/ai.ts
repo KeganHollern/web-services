@@ -3,6 +3,7 @@ import {
   TECH_CATALOG,
   UNIT_BLUEPRINTS,
 } from "../data/scenario-2024";
+import { evaluateTradeDeals } from "./ai-trade";
 import {
   areAtFullWar,
   areHostileOrAtWar,
@@ -45,7 +46,7 @@ import type {
   UnitState,
   UnitType,
 } from "./types";
-import { areAllied, isUnitDetectedBy } from "./warfare";
+import { areAllied, findFallbackPath, isUnitDetectedBy } from "./warfare";
 
 export interface ScheduledAICommand {
   actorId: NationId;
@@ -465,6 +466,12 @@ function selectNextTech(
   return { type: "START_TECH", techId: bestTech.id };
 }
 
+/** A worn-out brigade withdraws only from enemies closer than this. */
+const WITHDRAW_THREAT_KM = 135;
+
+/** Brigades a country at war tries to keep, on top of the square root of its population in millions. */
+const WAR_BRIGADES_BASE = 4;
+
 function selectProductionCommand(
   state: GameState,
   nation: NationState,
@@ -488,7 +495,13 @@ function selectProductionCommand(
   const warForceCap = Math.max(peaceForceCap + 6, 14 + Math.floor(nation.gdpB / 450));
   const totalStandingAndQueued = ownUnits.length + nation.productionQueue.length;
   if (!atWar && totalStandingAndQueued >= peaceForceCap) return null;
-  if (atWar && totalStandingAndQueued >= warForceCap) return null;
+  // At war, replacing lost brigades comes first, however many aircraft, radars and batteries are standing
+  const isBrigade = (type: UnitType): boolean => type === "MECH_ARMOR" || type === "SPEC_OPS";
+  const brigades =
+    ownUnits.filter((u) => isBrigade(u.type)).length +
+    nation.productionQueue.filter((q) => isBrigade(q.unitType)).length;
+  const needsBrigades = atWar && brigades < WAR_BRIGADES_BASE + Math.floor(Math.sqrt(nation.popM));
+  if (atWar && !needsBrigades && totalStandingAndQueued >= warForceCap) return null;
 
   // Count active maneuver units + regional support arsenal + queued builds
   const counts: Record<UnitType, number> = {
@@ -519,6 +532,8 @@ function selectProductionCommand(
 
   if (counts.MECH_ARMOR === 0) {
     chosenType = "MECH_ARMOR";
+  } else if (needsBrigades && totalStandingAndQueued >= warForceCap) {
+    chosenType = counts.SPEC_OPS * 3 < counts.MECH_ARMOR ? "SPEC_OPS" : "MECH_ARMOR";
   } else if ((nation.isMajor || atWar) && counts.SAM_ABM === 0 && nation.dailyMilIC >= 0.7) {
     chosenType = "SAM_ABM";
   } else if (
@@ -663,41 +678,17 @@ function evaluateOperationalWarfare(
 
   if (ownManeuverUnits.length === 0 && nation.cyberBandwidth < 25) return cmds;
 
-  // 1. Retreat ground units (Tank / Infantry) with org < 26 to nearest safe supplied friendly city via overland path
+  // 1. Pull worn-out brigades a short way back, but let those already clear of the enemy rest where they are
   const retreatingIds: string[] = [];
 
   for (const u of ownManeuverUnits) {
     if (u.type !== "MECH_ARMOR" && u.type !== "SPEC_OPS") continue;
-    if (u.org < 26 && u.posture !== "RETREAT" && u.waypoints.length === 0) {
-      let bestCity: CityState | undefined;
-      let bestDist = Infinity;
-      for (const c of controlledCities) {
-        if (!canLandUnitEnterPoint(state, nation.id, c.pos, c.countryId)) continue;
-        if (c.siegeProgress > 0.1 || c.supplyConnected < 0.3) continue;
-        let endangered = false;
-        for (const eg of enemyGround) {
-          if (fastTangentKm(c.pos.lon, c.pos.lat, eg.pos.lon, eg.pos.lat) < 70) {
-            endangered = true;
-            break;
-          }
-        }
-        if (endangered) continue;
-        const d = fastTangentKm(u.pos.lon, u.pos.lat, c.pos.lon, c.pos.lat);
-        if (d > 30 && d < bestDist) {
-          bestDist = d;
-          bestCity = c;
-        }
-      }
-      if (bestCity) {
-        retreatingIds.push(u.id);
-        cmds.push({
-          type: "MOVE_UNITS",
-          unitIds: [u.id],
-          waypoints: [bestCity.pos],
-          posture: "MOVE",
-        });
-      }
-    }
+    if (u.org >= 26 || u.posture === "RETREAT" || u.waypoints.length > 0) continue;
+    if (!enemyGround.some((eg) => haversineKm(eg.pos, u.pos) < WITHDRAW_THREAT_KM)) continue;
+    const path = findFallbackPath(state, u);
+    if (path.length === 0) continue;
+    retreatingIds.push(u.id);
+    cmds.push({ type: "MOVE_UNITS", unitIds: [u.id], waypoints: [path[path.length - 1]], posture: "MOVE" });
   }
 
   // 2. Push idle healthy combat brigades (Tank / Infantry) toward frontline enemy threats & enemy cities
@@ -1559,6 +1550,11 @@ export function generateAICommandsForTick(state: GameState): ScheduledAICommand[
       );
       if (diploCmd) {
         out.push({ actorId: nationId, command: diploCmd });
+      } else {
+        const tradeCmd = evaluateTradeDeals(state, nation);
+        if (tradeCmd) {
+          out.push({ actorId: nationId, command: tradeCmd });
+        }
       }
     } else if (!nation.activeResearch) {
       // Keep R&D active immediately if a tech just completed

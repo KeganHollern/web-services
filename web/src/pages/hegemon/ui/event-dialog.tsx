@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, type SyntheticEvent } from "react";
+import { useEffect, useId, useRef } from "react";
 
 import type {
   ActivePopupEvent,
@@ -156,8 +156,9 @@ export function EventDialog({ state, onCommand }: EventDialogProps) {
 
   const shouldBeOpen = Boolean(activePeaceDeal || activeEvent);
 
-  // Imperatively open via showModal() / close via close() per Modern Web Guidance
-  useEffect(() => {
+  // Runs after every render and whenever the browser closes the dialog by itself (Chrome does on a repeated Esc),
+  // so it stays open for exactly as long as something is waiting for an answer
+  const syncOpenState = () => {
     const dialog = dialogRef.current;
     if (!dialog) return;
     if (shouldBeOpen) {
@@ -167,9 +168,10 @@ export function EventDialog({ state, onCommand }: EventDialogProps) {
     } else if (dialog.open) {
       dialog.close();
     }
-  }, [shouldBeOpen]);
+  };
+  useEffect(syncOpenState);
 
-  const peaceOptions: ReadonlyArray<PeaceSettlementOption> = useMemo(() => {
+  const listPeaceOptions = (): ReadonlyArray<PeaceSettlementOption> => {
     if (!activePeaceDeal) return [];
     if (activePeaceDeal.loserId === state.playerNationId) {
       return LOSER_PEACE_SETTLEMENTS;
@@ -190,37 +192,8 @@ export function EventDialog({ state, onCommand }: EventDialogProps) {
       }
       return opt;
     });
-  }, [activePeaceDeal, state]);
-
-  const resolveDefaultOrDismiss = () => {
-    if (activePeaceDeal) {
-      // Pressing Escape dismisses premature peace talks and keeps the current offensive active!
-      onCommand({
-        type: "RESOLVE_PEACE_DEAL",
-        peaceDealId: activePeaceDeal.id,
-        settlement: "CONTINUE_WAR",
-      });
-      return;
-    }
-    if (activeEvent) {
-      const fallbackId =
-        activeEvent.options.find(
-          (o) => o.id === activeEvent.defaultOptionId && !o.lockedReason,
-        )?.id ??
-        activeEvent.options.find((o) => !o.lockedReason)?.id ??
-        activeEvent.defaultOptionId;
-      onCommand({
-        type: "RESOLVE_EVENT",
-        eventUid: activeEvent.uid,
-        optionId: fallbackId,
-      });
-    }
   };
-
-  const handleCancel = (e: SyntheticEvent<HTMLDialogElement>) => {
-    e.preventDefault();
-    resolveDefaultOrDismiss();
-  };
+  const peaceOptions = listPeaceOptions();
 
   const victorName = activePeaceDeal
     ? state.nations[activePeaceDeal.victorId]?.name ?? activePeaceDeal.victorId
@@ -235,7 +208,9 @@ export function EventDialog({ state, onCommand }: EventDialogProps) {
       className="heg-dialog"
       aria-labelledby={titleId}
       data-urgency={activeEvent?.urgency}
-      onCancel={handleCancel}
+      onCancel={(e) => e.preventDefault()}
+      onClose={syncOpenState}
+      {...({ closedby: "none" } as Record<string, string>)}
     >
       {activePeaceDeal && (
         <div className="heg-dialog-body">

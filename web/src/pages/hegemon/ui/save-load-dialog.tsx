@@ -2,37 +2,36 @@ import { Trash2, X } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 
 import {
+  defaultSaveName,
   deleteSaveSlot,
   listSaveSlots,
+  loadGameFromSlot,
+  migrateOldSaves,
   SAVE_SLOT_IDS,
   saveGameToSlot,
   type SaveSlotId,
   type SaveSlotMeta,
-} from "../engine/simulation";
+} from "../engine/saves";
 import type { GameState } from "../engine/types";
 
 export interface SaveLoadDialogProps {
   readonly mode: "SAVE" | "LOAD" | null;
   readonly state: GameState;
+  /** False in the lobby, where there is no campaign to save yet. */
+  readonly canSave?: boolean;
   readonly onClose: () => void;
   readonly onSaved: (slotName: string) => void;
-  readonly onLoadSlot: (slotId: SaveSlotId) => void;
+  readonly onLoaded: (loaded: GameState) => void;
   readonly onSlotsChanged?: () => void;
-}
-
-function defaultCampaignSaveName(state: GameState): string {
-  const player = state.nations[state.playerNationId];
-  const ms = state.simTimestampUtcMs || state.startDateUtcMs + state.day * 86_400_000;
-  const dateStr = new Date(ms).toISOString().slice(0, 10);
-  return `${player?.name ?? state.playerNationId} · ${dateStr}`;
 }
 
 export function SaveLoadDialog({
   mode,
   state,
+  canSave = true,
   onClose,
   onSaved,
-  onLoadSlot,
+  onLoaded,
   onSlotsChanged,
 }: SaveLoadDialogProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
@@ -40,8 +39,11 @@ export function SaveLoadDialog({
   const inputId = useId();
 
   const [slots, setSlots] = useState<Array<SaveSlotMeta | null>>(() => listSaveSlots());
-  const [draftName, setDraftName] = useState(() => defaultCampaignSaveName(state));
+  const [draftName, setDraftName] = useState(() => defaultSaveName(state));
   const [activeMode, setActiveMode] = useState<"SAVE" | "LOAD">("SAVE");
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false); // Blocks a second click that arrives before `busy` is on screen
+  const [error, setError] = useState<string | null>(null);
 
   const [prevOpenMode, setPrevOpenMode] = useState<"SAVE" | "LOAD" | null>(null);
   if (mode !== prevOpenMode) {
@@ -49,9 +51,24 @@ export function SaveLoadDialog({
     if (mode !== null) {
       setActiveMode(mode);
       setSlots(listSaveSlots());
-      setDraftName(defaultCampaignSaveName(state));
+      setDraftName(defaultSaveName(state));
+      setError(null);
     }
   }
+
+  // Saves from earlier versions may still be on their way into the list
+  useEffect(() => {
+    if (mode === null) return;
+    let stale = false;
+    void migrateOldSaves().then((outcome) => {
+      if (stale) return;
+      setSlots(listSaveSlots());
+      if (!outcome.ok) setError(outcome.error);
+    });
+    return () => {
+      stale = true;
+    };
+  }, [mode]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -97,21 +114,47 @@ export function SaveLoadDialog({
     };
   }, []);
 
+  /** Runs one slot action at a time and shows its error, if any, in the dialog. */
+  const runSlotAction = async <T extends { readonly ok: true }>(
+    action: () => Promise<T | { readonly ok: false; readonly error: string }>,
+    onDone?: (outcome: T) => void,
+  ) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    setError(null);
+    const outcome = await action();
+    busyRef.current = false;
+    setBusy(false);
+    setSlots(listSaveSlots());
+    onSlotsChanged?.();
+    if (outcome.ok) onDone?.(outcome);
+    else setError(outcome.error);
+  };
+
   const handleSaveIntoSlot = (slotId: SaveSlotId, existing: SaveSlotMeta | null) => {
-    const chosenName = draftName.trim() || existing?.name || defaultCampaignSaveName(state);
-    const ok = saveGameToSlot(state, slotId, chosenName);
-    if (ok) {
-      setSlots(listSaveSlots());
-      onSlotsChanged?.();
-      onSaved(chosenName);
-      onClose();
-    }
+    const chosenName = draftName.trim() || existing?.name || defaultSaveName(state);
+    void runSlotAction(
+      () => saveGameToSlot(state, slotId, chosenName),
+      () => {
+        onSaved(chosenName);
+        onClose();
+      },
+    );
+  };
+
+  const handleLoadSlot = (slotId: SaveSlotId) => {
+    void runSlotAction(
+      () => loadGameFromSlot(slotId),
+      (outcome) => {
+        onLoaded(outcome.state);
+        onClose();
+      },
+    );
   };
 
   const handleDeleteSlot = (slotId: SaveSlotId) => {
-    deleteSaveSlot(slotId);
-    setSlots(listSaveSlots());
-    onSlotsChanged?.();
+    void runSlotAction(() => deleteSaveSlot(slotId));
   };
 
   return (
@@ -129,14 +172,16 @@ export function SaveLoadDialog({
               {activeMode === "SAVE" ? "Save Campaign" : "Load Campaign"}
             </h1>
             <div className="heg-saveload-head-actions">
-              <button
-                type="button"
-                className="heg-btn heg-btn-compact"
-                aria-pressed={activeMode === "SAVE"}
-                onClick={() => setActiveMode("SAVE")}
-              >
-                Save
-              </button>
+              {canSave && (
+                <button
+                  type="button"
+                  className="heg-btn heg-btn-compact"
+                  aria-pressed={activeMode === "SAVE"}
+                  onClick={() => setActiveMode("SAVE")}
+                >
+                  Save
+                </button>
+              )}
               <button
                 type="button"
                 className="heg-btn heg-btn-compact"
@@ -174,7 +219,18 @@ export function SaveLoadDialog({
             </div>
           )}
 
-          <div className="heg-slot-list" role="group" aria-label="Campaign save slots">
+          {error && (
+            <p role="alert" className="heg-saveload-error">
+              {error}
+            </p>
+          )}
+
+          <div
+            className="heg-slot-list"
+            role="group"
+            aria-label="Campaign save slots"
+            aria-busy={busy || undefined}
+          >
             {SAVE_SLOT_IDS.map((slotId, idx) => {
               const meta = slots[idx] ?? null;
               return (
@@ -210,6 +266,7 @@ export function SaveLoadDialog({
                       <button
                         type="button"
                         className="heg-btn heg-btn-teal heg-btn-compact"
+                        aria-disabled={busy || undefined}
                         onClick={() => handleSaveIntoSlot(slotId, meta)}
                       >
                         {meta ? "Overwrite" : "Save Here"}
@@ -219,11 +276,9 @@ export function SaveLoadDialog({
                         type="button"
                         className="heg-btn heg-btn-primary heg-btn-compact"
                         autoFocus={idx === 0 && Boolean(meta)}
-                        aria-disabled={!meta || undefined}
+                        aria-disabled={!meta || busy || undefined}
                         onClick={() => {
-                          if (!meta) return;
-                          onLoadSlot(slotId);
-                          onClose();
+                          if (meta) handleLoadSlot(slotId);
                         }}
                       >
                         Load
@@ -236,6 +291,7 @@ export function SaveLoadDialog({
                         className="heg-queue-cancel"
                         aria-label={`Delete ${meta.name}`}
                         title="Delete save slot"
+                        aria-disabled={busy || undefined}
                         onClick={() => handleDeleteSlot(slotId)}
                       >
                         <Trash2 size={13} aria-hidden="true" />

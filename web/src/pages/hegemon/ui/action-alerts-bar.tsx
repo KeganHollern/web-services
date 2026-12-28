@@ -9,7 +9,6 @@ import {
   ShieldAlert,
   Users,
 } from "lucide-react";
-import { useMemo } from "react";
 
 import { TECH_CATALOG } from "../data/scenario-2024";
 import {
@@ -86,7 +85,8 @@ export function ActionAlertsBar({
 }: ActionAlertsBarProps) {
   const player = state.nations[state.playerNationId];
 
-  const alerts = useMemo<ActionAlertItem[]>(() => {
+  // Built fresh on every render: `state` is changed in place, so there is nothing reliable to cache on
+  const buildAlerts = (): ActionAlertItem[] => {
     if (!player || !player.alive) return [];
     const items: ActionAlertItem[] = [];
 
@@ -203,7 +203,7 @@ export function ActionAlertsBar({
       items.push({
         id: "oil-shortage",
         label: "Out of Oil",
-        title: `Oil stockpile depleted — Tanks, Ships & Jets -${pct}% speed. Build Oil Hubs or sign Trade Pact`,
+        title: `Oil stockpile depleted — Tanks, Ships & Jets -${pct}% speed. Build Oil Hubs or trade for oil`,
         tone: player.resourceShortage.ENG >= 0.45 ? "urgent" : "warn",
         icon: "oil",
         onAct: () => onOpenTab("ECON"),
@@ -216,7 +216,7 @@ export function ActionAlertsBar({
       items.push({
         id: "min-shortage",
         label: "Out of Minerals",
-        title: `Mineral stockpile depleted — Construction -${pct}% speed. Sign Mineral Trade Pact or lower tariffs`,
+        title: `Mineral stockpile depleted — Construction -${pct}% speed. Trade for minerals or take a deposit`,
         tone: player.resourceShortage.MIN >= 0.45 ? "urgent" : "warn",
         icon: "factory",
         onAct: () => onOpenTab("ECON"),
@@ -229,7 +229,7 @@ export function ActionAlertsBar({
       items.push({
         id: "chip-shortage",
         label: "Out of Chips",
-        title: `Chip stockpile depleted — Research & reloads -${pct}% speed. Build Chip Fabs or sign Trade Pact`,
+        title: `Chip stockpile depleted — Research & reloads -${pct}% speed. Build Chip Fabs or trade for chips`,
         tone: player.resourceShortage.CHIP >= 0.45 ? "urgent" : "warn",
         icon: "research",
         onAct: () => onOpenTab("ECON"),
@@ -296,19 +296,8 @@ export function ActionAlertsBar({
     }
 
     return items;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    onFocusGeo,
-    onOpenTab,
-    onSelectUnits,
-    player,
-    player?.activeResearch,
-    player?.defcon,
-    player?.nuclearAuthorized,
-    player?.productionQueue.length,
-    state.defcon,
-    state.tick,
-  ]);
+  };
+  const alerts = buildAlerts();
 
   if (alerts.length === 0) return null;
 

@@ -1,5 +1,4 @@
 import { X } from "lucide-react";
-import { useMemo } from "react";
 
 import { isRegionalSupportUnitType } from "../data/scenario-2024";
 import { clamp, haversineKm } from "../engine/geo";
@@ -57,6 +56,76 @@ const UNIT_TYPE_PLURAL: Readonly<Record<UnitType, string>> = {
 const REGIONAL_SELECT_RADIUS_KM = 1600;
 const GARRISON_CITY_RADIUS_KM = 45;
 
+interface UnitGroup {
+  readonly type: UnitType;
+  readonly list: UnitState[];
+  readonly avgHpPct: number;
+}
+
+function groupUnitsByType(units: readonly UnitState[]): UnitGroup[] {
+  const byType = new Map<UnitType, UnitState[]>();
+  for (const u of units) {
+    const bucket = byType.get(u.type);
+    if (bucket) bucket.push(u);
+    else byType.set(u.type, [u]);
+  }
+  return UNIT_TYPE_ORDER.filter((t) => byType.has(t)).map((type) => {
+    const list = byType.get(type)!;
+    const sumPct = list.reduce(
+      (acc, u) => acc + clamp((u.hp / Math.max(1, u.maxHp)) * 100, 1, 100),
+      0,
+    );
+    return {
+      type,
+      list,
+      avgHpPct: Math.round(sumPct / list.length),
+    };
+  });
+}
+
+/** The wider selection offered when every selected unit is the same type: those nearby first, then all of them. */
+function findMoreOfType(state: GameState, { type, list }: UnitGroup) {
+  const allOfType = Object.values(state.units).filter(
+    (u) =>
+      u.hp > 0 &&
+      u.nationId === state.playerNationId &&
+      u.type === type &&
+      !u.isInsurgent &&
+      !isRegionalSupportUnitType(u.type),
+  );
+  const nearbyOfType = allOfType.filter((cand) =>
+    list.some((sel) => haversineKm(sel.pos, cand.pos) <= REGIONAL_SELECT_RADIUS_KM),
+  );
+  const targetPool =
+    nearbyOfType.length > list.length ? nearbyOfType : allOfType;
+  const isRegionalStep =
+    nearbyOfType.length > list.length && nearbyOfType.length < allOfType.length;
+
+  return {
+    type,
+    targetPool,
+    allCount: allOfType.length,
+    canExpand: targetPool.length > list.length,
+    scopeHint: isRegionalStep ? "within 1,600 km" : "nationwide",
+  };
+}
+
+function findGarrisonCity(state: GameState, units: readonly UnitState[]): CityState | null {
+  let bestCity: CityState | null = null;
+  let bestDist = GARRISON_CITY_RADIUS_KM;
+  for (const city of Object.values(state.cities)) {
+    if (city.controllerId !== state.playerNationId) continue;
+    for (const u of units) {
+      const dist = haversineKm(u.pos, city.pos);
+      if (dist <= bestDist) {
+        bestDist = dist;
+        bestCity = city;
+      }
+    }
+  }
+  return bestCity;
+}
+
 export function SelectedUnitsPanel({
   state,
   hud,
@@ -64,85 +133,23 @@ export function SelectedUnitsPanel({
 }: SelectedUnitsPanelProps) {
   const player = state.nations[state.playerNationId];
 
-  const friendlyUnits = useMemo(() => {
-    if (!player) return [];
-    return hud.selectedUnitIds
-      .map((id) => state.units[id])
-      .filter((u): u is UnitState =>
-        Boolean(
-          u &&
-            u.hp > 0 &&
-            u.nationId === player.id &&
-            !isRegionalSupportUnitType(u.type),
-        ),
-      );
-  }, [hud.selectedUnitIds, player, state.units]);
-
-  const groupedUnits = useMemo(() => {
-    const byType = new Map<UnitType, UnitState[]>();
-    for (const u of friendlyUnits) {
-      const bucket = byType.get(u.type);
-      if (bucket) bucket.push(u);
-      else byType.set(u.type, [u]);
-    }
-    return UNIT_TYPE_ORDER.filter((t) => byType.has(t)).map((type) => {
-      const list = byType.get(type)!;
-      const sumPct = list.reduce(
-        (acc, u) => acc + clamp((u.hp / Math.max(1, u.maxHp)) * 100, 1, 100),
-        0,
-      );
-      return {
-        type,
-        list,
-        avgHpPct: Math.round(sumPct / list.length),
-      };
-    });
-  }, [friendlyUnits]);
-
-  const singleTypeExpansion = useMemo(() => {
-    if (!player || groupedUnits.length !== 1) return null;
-    const { type, list } = groupedUnits[0];
-    const allOfType = Object.values(state.units).filter(
-      (u) =>
-        u.hp > 0 &&
-        u.nationId === player.id &&
-        u.type === type &&
-        !u.isInsurgent &&
-        !isRegionalSupportUnitType(u.type),
+  const friendlyUnits = hud.selectedUnitIds
+    .map((id) => state.units[id])
+    .filter((u): u is UnitState =>
+      Boolean(
+        u &&
+          u.hp > 0 &&
+          u.nationId === player?.id &&
+          !isRegionalSupportUnitType(u.type),
+      ),
     );
-    const nearbyOfType = allOfType.filter((cand) =>
-      list.some((sel) => haversineKm(sel.pos, cand.pos) <= REGIONAL_SELECT_RADIUS_KM),
-    );
-    const targetPool =
-      nearbyOfType.length > list.length ? nearbyOfType : allOfType;
-    const isRegionalStep =
-      nearbyOfType.length > list.length && nearbyOfType.length < allOfType.length;
 
-    return {
-      type,
-      targetPool,
-      allCount: allOfType.length,
-      canExpand: targetPool.length > list.length,
-      scopeHint: isRegionalStep ? "within 1,600 km" : "nationwide",
-    };
-  }, [groupedUnits, player, state.units]);
+  const groupedUnits = groupUnitsByType(friendlyUnits);
 
-  const garrisonCity = useMemo(() => {
-    if (!player || friendlyUnits.length === 0) return null;
-    let bestCity: CityState | null = null;
-    let bestDist = GARRISON_CITY_RADIUS_KM;
-    for (const city of Object.values(state.cities)) {
-      if (city.controllerId !== player.id) continue;
-      for (const u of friendlyUnits) {
-        const dist = haversineKm(u.pos, city.pos);
-        if (dist <= bestDist) {
-          bestDist = dist;
-          bestCity = city;
-        }
-      }
-    }
-    return bestCity;
-  }, [friendlyUnits, player, state.cities]);
+  const singleTypeExpansion =
+    groupedUnits.length === 1 ? findMoreOfType(state, groupedUnits[0]) : null;
+
+  const garrisonCity = findGarrisonCity(state, friendlyUnits);
 
   if (!player || friendlyUnits.length === 0) return null;
 

@@ -25,6 +25,8 @@ import {
   pointInMultiPolygon,
 } from "./geo";
 import { getCountryAtPoint } from "./nav";
+import { ensureOccupationRecord, syncHeldSites } from "./occupation";
+import { getGroundHold } from "./trenches";
 import type {
   CityId,
   CityState,
@@ -739,19 +741,8 @@ export function seedInitialFrontline2024(state: GameState): void {
     }
   }
 
-  const rus = state.nations["RUS"];
-  if (rus) {
-    rus.occupations["UKR"] = {
-      originalOwnerId: "UKR",
-      occupierId: "RUS",
-      law: "MILITARY_GOVERNOR",
-      resistance: 38,
-      compliance: 18,
-      garrisonFulfillment: 1,
-      highResistanceDays: 0,
-      inExile: false,
-    };
-  }
+  syncHeldSites(state);
+  ensureOccupationRecord(state, "RUS", "UKR");
 
   ukrGrid.cachedContours = extractSmoothContours(state, ukrGrid);
   ukrGrid.dirty = false;
@@ -1926,6 +1917,29 @@ function doesRootReachFriendlyHomelandCapital(
   return false;
 }
 
+/** A unit's wide influence shapes the front; this much stronger pull keeps the ground it stands on in its hands. */
+const CORE_HOLD_KM = 70;
+const CORE_HOLD_WEIGHT = 4;
+const INV_CORE_HOLD_R2 = 1 / (CORE_HOLD_KM * CORE_HOLD_KM);
+
+/** How far boats from a friendly city reach troops cut off on a coast, and how much they carry. */
+const SEA_SUPPLY_RANGE_KM = 500;
+const SEA_SUPPLY_EFFICIENCY = 0.7;
+
+function isSeaBlockaded(
+  state: GameState,
+  unit: UnitState,
+  carriers: readonly UnitState[],
+  submarines: readonly UnitState[],
+): boolean {
+  const isEnemyWithin = (ships: readonly UnitState[], km: number): boolean =>
+    ships.some((ship) => areNationsAtWar(state, unit.nationId, ship.nationId) && haversineKm(unit.pos, ship.pos) < km);
+  return isEnemyWithin(carriers, 360) || isEnemyWithin(submarines, 280);
+}
+
+/** Supply for aircraft based in their own country but far from any city. */
+const REMOTE_AIRFIELD_SUPPLY = 0.5;
+
 /**
  * Steps smooth free-map frontline radial kernels, city anchors, gap-sealing simplex fields,
  * contour extraction, and (when `solveSupply === true`) multi-modal city/unit operational supply & encirclement.
@@ -1934,8 +1948,12 @@ export function stepFrontlinesAndSupply(
   state: GameState,
   dtHours: number,
   solveSupply = true,
+  supplyHours = dtHours,
 ): void {
   const dt = Math.max(0, dtHours);
+  // Hours since supply was last solved. The live game moves the front many times between two solves,
+  // so this is not the same as `dtHours` there.
+  const supplyDt = solveSupply ? Math.max(0, supplyHours) : 0;
   const allUnits = Object.values(state.units);
   const allCities = Object.values(state.cities);
 
@@ -2015,7 +2033,8 @@ export function stepFrontlinesAndSupply(
       hpRatio *
       (0.25 + 0.75 * orgRatio) *
       (0.3 + 0.7 * supRatio) *
-      dronesMult;
+      dronesMult *
+      getGroundHold(u);
 
     const creditFactionId =
       u.nationId === standingSov || alliedLiberator ? standingSov : u.nationId;
@@ -2197,7 +2216,8 @@ export function stepFrontlinesAndSupply(
             nearUnitCount[fOffset + idx]++;
             if (distSq < rSq) {
               const q = 1.0 - distSq * invR2;
-              injections[fOffset + idx] += pl.power * q * q;
+              const near = Math.max(0, 1.0 - distSq * INV_CORE_HOLD_R2);
+              injections[fOffset + idx] += pl.power * (q * q + CORE_HOLD_WEIGHT * near * near);
             }
           }
         }
@@ -2592,7 +2612,7 @@ export function stepFrontlinesAndSupply(
 
   // 2. Decay empty encircled grid cells without defending units gently (+0.04 * dtHours)
   //    so pinched-off undefended pockets collapse cleanly!
-  if (dt > 0) {
+  if (supplyDt > 0) {
     for (let g = 0; g < gridIds.length; g++) {
       const cid = gridIds[g];
       const grid = state.occupationGrids[cid];
@@ -2661,7 +2681,7 @@ export function stepFrontlinesAndSupply(
         registerFactionOnGrid(grid, surrFaction);
         const fArr = grid.weights[comp.factionId];
         const sArr = grid.weights[surrFaction];
-        const decay = 0.04 * dt;
+        const decay = 0.04 * supplyDt;
 
         for (let k = 0; k < comp.cells.length; k++) {
           const idx = comp.cells[k];
@@ -2762,6 +2782,9 @@ export function stepFrontlinesAndSupply(
 
   const hubLoad = new Map<string, number>();
   const matches: UnitSupplyMatch[] = [];
+  /** What a hub can still deliver to one more unit, so units spread out instead of crowding the nearest city. */
+  const getRoomFactor = (hubKey: string, capacity: number, demand: number): number =>
+    Math.min(1, capacity / Math.max(0.1, (hubLoad.get(hubKey) ?? 0) + demand));
 
   for (let i = 0; i < allUnits.length; i++) {
     const u = allUnits[i];
@@ -2821,6 +2844,7 @@ export function stepFrontlinesAndSupply(
       let bestKey: string | null = null;
       let bestCap = 1;
       let bestEff = 0;
+      let bestScore = 0;
 
       for (let c = 0; c < activeSuppliedCities.length; c++) {
         const city = activeSuppliedCities[c];
@@ -2832,7 +2856,10 @@ export function stepFrontlinesAndSupply(
         const dist = haversineKm(u.pos, city.pos);
         if (dist > airRangeKm) continue;
         const eff = city.supplyConnected * (1.0 - 0.28 * Math.pow(dist / airRangeKm, 1.5));
-        if (eff > bestEff) {
+        if (eff <= bestScore) continue;
+        const score = eff * getRoomFactor(`city:${city.id}`, city.supplyCapacity, bp.supplyDemand);
+        if (score > bestScore) {
+          bestScore = score;
           bestEff = eff;
           bestKey = `city:${city.id}`;
           bestCap = city.supplyCapacity;
@@ -2846,7 +2873,9 @@ export function stepFrontlinesAndSupply(
         if (dist > 550) continue;
         const hasBlueWater = nationHasTech(state, carrier.nationId, "LOGISTICS_T3");
         const eff = (hasBlueWater ? 1.0 : 0.9) * (1.0 - 0.25 * (dist / 550));
-        if (eff > bestEff) {
+        const score = eff * getRoomFactor(`carrier:${carrier.id}`, hasBlueWater ? 48 : 32, bp.supplyDemand);
+        if (score > bestScore) {
+          bestScore = score;
           bestEff = eff;
           bestKey = `carrier:${carrier.id}`;
           bestCap = hasBlueWater ? 48 : 32;
@@ -2863,12 +2892,15 @@ export function stepFrontlinesAndSupply(
           rawEfficiency: bestEff,
         });
       } else {
+        // Out of reach of any airbase. Over friendly soil that means thin supply, not a siege.
+        const below = findUnitCountryFast(u.id, u.pos, u.nationId, true);
+        const overFriendlySoil = below !== null && areFriendlyForSupply(state, u.nationId, below, atWarSet);
         matches.push({
           unit: u,
-          encircled: true,
+          encircled: !overFriendlySoil,
           hubKey: null,
           hubCapacity: 0,
-          rawEfficiency: 0,
+          rawEfficiency: overFriendlySoil ? REMOTE_AIRFIELD_SUPPLY : 0,
         });
       }
       continue;
@@ -2878,6 +2910,7 @@ export function stepFrontlinesAndSupply(
     const standingCountry = unitCountries.get(u.id) ?? findUnitCountryFast(u.id, u.pos, u.nationId, true);
     const reachableRoots: number[] = [];
     let anchoredByTheaterOrBorder = false;
+    let holdsCoast = false;
 
     if (standingCountry !== null) {
       const grid = state.occupationGrids[standingCountry];
@@ -2919,6 +2952,7 @@ export function stepFrontlinesAndSupply(
                     !u.isInsurgent &&
                     areAlliedOrSame(state, u.nationId, standingCountry));
                 if (friendlyCell) {
+                  if (comp.touchesCoast) holdsCoast = true;
                   const nid = theater.gridCompNodeId.get(`${standingCountry}:${compId}`);
                   if (nid !== undefined) {
                     const root = theater.nodeTheaterRoot[nid];
@@ -2959,6 +2993,7 @@ export function stepFrontlinesAndSupply(
     let bestKey: string | null = null;
     let bestCap = 1;
     let bestEff = 0;
+    let bestScore = 0;
 
     // Candidate 1: Friendly supplied cities within 650 km through friendly-controlled territory (bucketed by theater root!).
     let bestLongHaulCity: CityState | null = null;
@@ -2977,7 +3012,10 @@ export function stepFrontlinesAndSupply(
           if (dist <= 650) {
             const distEff = 1.0 - 0.35 * Math.pow(dist / 650, 1.6);
             const eff = distEff * city.supplyConnected;
-            if (eff > bestEff) {
+            if (eff <= bestScore) continue;
+            const score = eff * getRoomFactor(`city:${city.id}`, city.supplyCapacity, bp.supplyDemand);
+            if (score > bestScore) {
+              bestScore = score;
               bestEff = eff;
               bestKey = `city:${city.id}`;
               bestCap = city.supplyCapacity;
@@ -3007,7 +3045,9 @@ export function stepFrontlinesAndSupply(
           nationHasTech(state, u.nationId, "LOGISTICS_T3") ||
           nationHasTech(state, carrier.nationId, "LOGISTICS_T3");
         const eff = (hasAmphibTech ? 1.0 : 0.86) * (1.0 - 0.3 * (dist / 380));
-        if (eff > bestEff) {
+        const score = eff * getRoomFactor(`carrier:${carrier.id}`, hasAmphibTech ? 51 : 34, bp.supplyDemand);
+        if (score > bestScore) {
+          bestScore = score;
           bestEff = eff;
           bestKey = `carrier:${carrier.id}`;
           bestCap = hasAmphibTech ? 51 : 34;
@@ -3026,6 +3066,21 @@ export function stepFrontlinesAndSupply(
         bestLongHaulCity.supplyConnected;
       bestKey = `city:${bestLongHaulCity.id}`;
       bestCap = bestLongHaulCity.supplyCapacity;
+    }
+
+    // Candidate 4: a pocket with its back to open water is supplied by boat from a friendly city nearby.
+    if (bestKey === null && !anchoredByTheaterOrBorder && holdsCoast && !isSeaBlockaded(state, u, carriers, submarines)) {
+      for (const city of activeSuppliedCities) {
+        if (!areFriendlyForSupply(state, u.nationId, city.controllerId, atWarSet)) continue;
+        const dist = haversineKm(u.pos, city.pos);
+        if (dist > SEA_SUPPLY_RANGE_KM) continue;
+        const eff = SEA_SUPPLY_EFFICIENCY * city.supplyConnected;
+        if (eff > bestEff) {
+          bestEff = eff;
+          bestKey = `city:${city.id}`;
+          bestCap = city.supplyCapacity;
+        }
+      }
     }
 
     if (bestKey === null && !anchoredByTheaterOrBorder) {
@@ -3050,9 +3105,10 @@ export function stepFrontlinesAndSupply(
     }
   }
 
-  // Pass 2: Apply hub saturation & smooth supplyStock lerp (refill over 12h, drain over 54h).
-  const refillAlpha = dt > 0 ? Math.min(1, dt / 12) : 0;
-  const drainAlpha = dt > 0 ? Math.min(1, dt / 54) : 0;
+  // Pass 2: Apply hub saturation & smooth supplyStock lerp. The rates are per 3 hours and compound, so
+  // one 12-hour solve gives the same result as four 3-hour ones.
+  const refillAlpha = 1 - Math.pow(1 - 3 / 12, supplyDt / 3);
+  const drainAlpha = 1 - Math.pow(1 - 3 / 54, supplyDt / 3);
 
   for (let i = 0; i < matches.length; i++) {
     const m = matches[i];
@@ -3072,7 +3128,7 @@ export function stepFrontlinesAndSupply(
       targetSupply = clamp(m.rawEfficiency * satFactor, 0, 1);
     }
 
-    if (dt > 0) {
+    if (supplyDt > 0) {
       const alpha = targetSupply >= u.supplyStock ? refillAlpha : drainAlpha;
       u.supplyStock = clamp(u.supplyStock + (targetSupply - u.supplyStock) * alpha, 0, 1);
     }
@@ -3082,6 +3138,43 @@ export function stepFrontlinesAndSupply(
 // ---------------------------------------------------------------------------
 // 6. Core Sovereign Land Held Ratio
 // ---------------------------------------------------------------------------
+
+/**
+ * Moves every cell `fromId` holds inside `hostId` to `toId` and leaves other occupiers' ground alone.
+ * The grid is dropped once nobody else holds land on it.
+ */
+export function transferGridControl(
+  state: GameState,
+  hostId: NationId,
+  fromId: NationId,
+  toId: NationId,
+): void {
+  const grid = state.occupationGrids[hostId];
+  if (!grid) return;
+  const total = grid.width * grid.height;
+  registerFactionOnGrid(grid, toId);
+  const from = grid.weights[fromId];
+  const to = grid.weights[toId];
+  if (from && fromId !== toId) {
+    for (let idx = 0; idx < total; idx++) {
+      if (grid.landMask[idx] !== 1) continue;
+      to[idx] = clamp((to[idx] ?? 0) + (from[idx] ?? 0), 0, 1);
+      from[idx] = 0;
+    }
+  }
+
+  const othersHoldLand = grid.factions.some((fid) => {
+    if (fid === hostId || fid === toId) return false;
+    const w = grid.weights[fid];
+    return grid.landMask.some((land, idx) => land === 1 && (w?.[idx] ?? 0) > 0.5);
+  });
+  if (!othersHoldLand) {
+    delete state.occupationGrids[hostId];
+    return;
+  }
+  grid.cachedContours = extractSmoothContours(state, grid);
+  grid.dirty = false;
+}
 
 /**
  * Returns `1.0` if `occupationGrids[countryId]` does not exist;

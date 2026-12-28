@@ -1238,12 +1238,14 @@ export function attachMapInput(config: MapInputConfig): () => void {
       return;
     }
 
-    // F1..F4 Map Modes
+    // Map modes. F5 is left alone because it reloads the page.
     const modeMap: Record<string, MapMode> = {
       F1: "POLITICAL",
       F2: "DIPLOMATIC",
       F3: "SUPPLY",
       F4: "STRATCOM",
+      F6: "RESISTANCE",
+      F7: "RESOURCES",
     };
     if (modeMap[e.key]) {
       e.preventDefault();

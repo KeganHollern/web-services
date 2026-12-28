@@ -8,6 +8,7 @@ import {
   pointInMultiPolygon,
   slerpGeo,
 } from "./geo";
+import { quoteTradeDeal } from "./trade";
 import type {
   CeasefireTerms,
   ChokepointState,
@@ -17,6 +18,7 @@ import type {
   NationId,
   NationState,
   StrategicCyberOpId,
+  ResourceKey,
 } from "./types";
 
 export const BORDER_CONFLICT_AOE_KM = 215;
@@ -208,6 +210,27 @@ export function minDistanceToChainsKm(pt: GeoPoint, chains: readonly (readonly G
     }
   }
   return best;
+}
+
+/** Same answer as comparing `minDistanceToChainsKm` with a limit, but skips far segments. Runs for every map cell. */
+function isWithinKmOfChains(pt: GeoPoint, chains: readonly (readonly GeoPoint[])[], limitKm: number): boolean {
+  const kmPerLon = 111.32 * Math.max(0.2, Math.cos((pt.lat * Math.PI) / 180));
+  const north = pt.lat + limitKm / 110.57;
+  const south = pt.lat - limitKm / 110.57;
+  const east = pt.lon + limitKm / kmPerLon;
+  const west = pt.lon - limitKm / kmPerLon;
+  for (const chain of chains) {
+    for (let i = 0; i < chain.length - 1; i++) {
+      const a = chain[i];
+      const b = chain[i + 1];
+      if (a.lat > north && b.lat > north) continue;
+      if (a.lat < south && b.lat < south) continue;
+      if (a.lon > east && b.lon > east) continue;
+      if (a.lon < west && b.lon < west) continue;
+      if (pointToSegmentClosestGeo(pt, a, b).distKm <= limitKm) return true;
+    }
+  }
+  return false;
 }
 
 function resampleFullContiguousChain(
@@ -882,19 +905,26 @@ export function getBaseTerritorySovereign(state: GameState, countryId: NationId)
   const coreCityIds = CORE_CITY_IDS_BY_COUNTRY[countryId];
 
   if (!nation.alive) {
+    // An eliminated country can be split between occupiers: the one holding most of its cities leads
+    let leadHolderId: NationId | null = null;
+    let leadVp = 0;
+    const vpByHolder: Record<NationId, number> = {};
+    for (const cityId of coreCityIds ?? []) {
+      const c = state.cities[cityId];
+      if (!c || c.controllerId === countryId || !state.nations[c.controllerId]?.alive) continue;
+      const vp = (vpByHolder[c.controllerId] ?? 0) + Math.max(1, c.vp);
+      vpByHolder[c.controllerId] = vp;
+      if (vp > leadVp) {
+        leadVp = vp;
+        leadHolderId = c.controllerId;
+      }
+    }
+    if (leadHolderId) return leadHolderId;
     if (
       state.nations[state.playerNationId]?.alive &&
       state.nations[state.playerNationId]?.occupations[countryId]
     ) {
       return state.playerNationId;
-    }
-    if (coreCityIds) {
-      for (let i = 0; i < coreCityIds.length; i++) {
-        const c = state.cities[coreCityIds[i]];
-        if (c && c.controllerId !== countryId && state.nations[c.controllerId]?.alive) {
-          return c.controllerId;
-        }
-      }
     }
     for (const [nid, nat] of Object.entries(state.nations)) {
       if (nat.alive && nat.occupations[countryId]) {
@@ -1390,7 +1420,7 @@ export function isInBorderConflictAoE(
   // 1. Static mutual land border (across homeland + ALL annexed/occupied territories!) + pre-hostilities frozen frontline!
   const staticChains = getStaticBorderConflictChains(state, a, b);
   if (staticChains.length > 0) {
-    if (minDistanceToChainsKm(pos, staticChains) <= radiusKm) {
+    if (isWithinKmOfChains(pos, staticChains, radiusKm)) {
       return true;
     }
     if (
@@ -1538,6 +1568,32 @@ export function clearHostilitiesBorderBaseline(
     delete eBA.frozenBorderChains;
     delete eBA.frozenOccupiedPolygons;
   }
+}
+
+/** Returns two countries to peace without touching territory. */
+export function standDownHostilities(state: GameState, a: NationId, b: NationId): void {
+  for (const edge of [state.nations[a]?.relations[b], state.nations[b]?.relations[a]]) {
+    if (!edge) continue;
+    if (edge.stance === "DECLARED_WAR" || edge.stance === "PROXY_HOSTILITY") edge.stance = "NEUTRAL";
+    edge.conflictStartedDay = undefined;
+  }
+  clearHostilitiesBorderBaseline(state, a, b);
+}
+
+/** A country that no longer exists cannot be at war: closes every conflict and talk it was part of. */
+export function closeConflictsOfEliminatedNation(state: GameState, nationId: NationId): void {
+  const fallen = state.nations[nationId];
+  if (!fallen) return;
+  for (const other of Object.values(state.nations)) {
+    if (other.id === nationId) continue;
+    if (areHostileOrAtWar(state, other.id, nationId)) standDownHostilities(state, other.id, nationId);
+  }
+  state.pendingPeaceDeals = state.pendingPeaceDeals.filter(
+    (d) => d.victorId !== nationId && d.loserId !== nationId,
+  );
+  state.activeEvents = state.activeEvents.filter(
+    (e) => !(e.counterpartyId === nationId && e.eventId.startsWith("DIPLO_")),
+  );
 }
 
 const emptyBaselineUpgradedSet = new WeakSet<object>();
@@ -1738,10 +1794,7 @@ export function canEnterHostileLandAtPoint(
   if (areAtFullWar(state, actorId, territoryOwnerId)) return true;
   if (areInHostilities(state, actorId, territoryOwnerId)) {
     const staticChains = getStaticBorderConflictChains(state, actorId, territoryOwnerId);
-    if (
-      staticChains.length > 0 &&
-      minDistanceToChainsKm(pt, staticChains) <= BORDER_SKIRMISH_MAX_DEPTH_KM
-    ) {
+    if (isWithinKmOfChains(pt, staticChains, BORDER_SKIRMISH_MAX_DEPTH_KM)) {
       return true;
     }
     if (isPointInPreHostilitiesOccupiedZone(state, actorId, territoryOwnerId, pt)) {
@@ -1755,10 +1808,7 @@ export function canEnterHostileLandAtPoint(
           continue;
         }
         const allyChains = getStaticBorderConflictChains(state, allyId, territoryOwnerId);
-        if (
-          allyChains.length > 0 &&
-          minDistanceToChainsKm(pt, allyChains) <= BORDER_SKIRMISH_MAX_DEPTH_KM
-        ) {
+        if (isWithinKmOfChains(pt, allyChains, BORDER_SKIRMISH_MAX_DEPTH_KM)) {
           return true;
         }
       }
@@ -2082,6 +2132,7 @@ export function evaluateDiploProposalAcceptance(
   actorId: NationId,
   targetId: NationId,
   kind: "ALLY" | "TRADE_PACT",
+  wanted?: ResourceKey,
 ): { accept: boolean; score: number; reason: string } {
   const actor = state.nations[actorId];
   const target = state.nations[targetId];
@@ -2158,6 +2209,8 @@ export function evaluateDiploProposalAcceptance(
       reason: infamy >= 20 ? `Infamy (${infamy})` : `Need +10 (${opStr})`,
     };
   }
+  const quote = quoteTradeDeal(state, actorId, targetId, wanted);
+  if (!quote.ok) return { accept: false, score, reason: quote.reason };
   return { accept: true, score, reason: `Opinion ${opStr}` };
 }
 

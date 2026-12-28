@@ -14,7 +14,6 @@ import {
 } from "lucide-react";
 import {
   useId,
-  useMemo,
   useRef,
   useState,
   type CSSProperties,
@@ -67,6 +66,7 @@ import {
 } from "../engine/economy";
 import { clamp } from "../engine/geo";
 import { isNationCoastal } from "../engine/nav";
+import { describeOffer, describeTradeDeal, quoteTradeDeal, RESOURCE_LABEL } from "../engine/trade";
 import type {
   CityId,
   CyberAbilityId,
@@ -77,12 +77,14 @@ import type {
   NationId,
   NationState,
   ResourceKey,
+  TradeDeal,
   SatelliteKind,
   TechTrackId,
   UnitId,
   UnitState,
   UnitType,
 } from "../engine/types";
+import { TradeDesk } from "./trade-desk";
 import { canNationBuildNuclearWarheads, computeUnitTechBonuses } from "../engine/warfare";
 import { UnitGlyph } from "./unit-glyph";
 
@@ -181,10 +183,10 @@ const RESOURCE_CARDS: ReadonlyArray<{
   { key: "CHIP", label: "Chips", outPenalty: "-60% Tech" },
 ];
 
-const PACT_LABEL: Readonly<Record<ResourceKey, string>> = {
+const DEAL_SHORT_LABEL: Readonly<Record<ResourceKey, string>> = {
   ENG: "Oil",
-  MIN: "Mineral",
-  CHIP: "Chip",
+  MIN: "Min",
+  CHIP: "Chips",
 };
 
 const TARIFF_OPTIONS: ReadonlyArray<{
@@ -274,6 +276,16 @@ function formatRate(net: number): string {
   return net >= 0 ? `+${num}` : `-${num}`;
 }
 
+/** "−7.5 Oil +5.2 Chips": what a deal costs and brings per day, short enough for a button. */
+function formatDealShort(
+  deal: Pick<TradeDeal, "gives" | "givesAmount" | "gets" | "getsAmount">,
+): string {
+  const parts: string[] = [];
+  if (deal.givesAmount > 0) parts.push(`−${deal.givesAmount.toFixed(1)} ${DEAL_SHORT_LABEL[deal.gives]}`);
+  if (deal.getsAmount > 0) parts.push(`+${deal.getsAmount.toFixed(1)} ${DEAL_SHORT_LABEL[deal.gets]}`);
+  return parts.join(" ");
+}
+
 function getDecreeCooldownDays(
   nation: NationState,
   decree: "WAR_BONDS" | "DRAFT_CALLUP" | "MEDIA_BLITZ",
@@ -284,6 +296,128 @@ function getDecreeCooldownDays(
   const untilDay =
     flag.expiresOnDay ?? (typeof flag.value === "number" ? flag.value : flag.setOnDay + 30);
   return Math.max(0, Math.ceil(untilDay - day));
+}
+
+/** Who the player is fighting, allied with and watching. Read on every render, because `state` changes in place. */
+function summarizeDiplomacy(state: GameState, player: NationState | undefined) {
+  if (!player) {
+    return {
+      warCountryIds: [] as NationId[],
+      hostileCountryIds: [] as NationId[],
+      allyCountryIds: [] as NationId[],
+      quickCountryIds: [] as NationId[],
+      cyberRivalIds: [] as NationId[],
+      topPowers: [] as NationState[],
+      maxCoalitionThreat: 0,
+    };
+  }
+
+  const unitCountByNation: Record<NationId, number> = {};
+  for (const u of Object.values(state.units)) {
+    if (u.hp <= 0 || u.isInsurgent) continue;
+    unitCountByNation[u.nationId] = (unitCountByNation[u.nationId] ?? 0) + 1;
+  }
+
+  const aliveNations = Object.values(state.nations).filter((n) => n.alive);
+  const ranked = aliveNations
+    .map((n) => ({
+      nation: n,
+      score:
+        n.gdpB +
+        (unitCountByNation[n.id] ?? 0) * 180 +
+        n.dailyMilIC * 110 +
+        Math.min(2200, n.nuclearWarheads * 45),
+    }))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 4)
+    .map((r) => r.nation);
+
+  const dynamicNeighbors = getNationDynamicNeighbors(state, player.id);
+  const neighborSet = new Set<NationId>(dynamicNeighbors);
+  let neighborThreat = 0;
+  let globalThreat = 0;
+
+  const wars: NationId[] = [];
+  const hostiles: NationId[] = [];
+  const allies: NationId[] = [];
+  for (const n of aliveNations) {
+    if (n.id === player.id) continue;
+    if (areAtFullWar(state, player.id, n.id)) {
+      wars.push(n.id);
+      continue;
+    }
+    if (areInHostilities(state, player.id, n.id)) {
+      hostiles.push(n.id);
+      const t = n.relations[player.id]?.threat ?? 0;
+      if (t > globalThreat) globalThreat = t;
+      if (neighborSet.has(n.id) && t > neighborThreat) neighborThreat = t;
+      continue;
+    }
+
+    if (isFormalAlly(state, player.id, n.id)) {
+      allies.push(n.id);
+    } else {
+      const t = n.relations[player.id]?.threat ?? 0;
+      if (t > globalThreat) globalThreat = t;
+      if (neighborSet.has(n.id) && t > neighborThreat) neighborThreat = t;
+    }
+  }
+
+  const rankNationId = (a: NationId, b: NationId) =>
+    Number(state.nations[b]?.isMajor ?? 0) - Number(state.nations[a]?.isMajor ?? 0) ||
+    (state.nations[b]?.gdpB ?? 0) - (state.nations[a]?.gdpB ?? 0);
+
+  wars.sort(rankNationId);
+  hostiles.sort(rankNationId);
+  allies.sort(rankNationId);
+
+  const topAllies = allies.slice(0, 3);
+  const seen = new Set<NationId>([player.id, ...wars, ...hostiles, ...topAllies]);
+  const others: NationId[] = [];
+  for (const nb of dynamicNeighbors) {
+    if (!seen.has(nb) && state.nations[nb]?.alive) {
+      seen.add(nb);
+      others.push(nb);
+    }
+  }
+  for (const maj of QUICK_MAJOR_IDS) {
+    if (!seen.has(maj) && state.nations[maj]?.alive) {
+      seen.add(maj);
+      others.push(maj);
+    }
+  }
+
+  const quickSlice = others.slice(
+    0,
+    Math.max(2, 8 - wars.length - hostiles.length - topAllies.length),
+  );
+
+  const rivalPool: NationId[] = [];
+  const pushRival = (id: NationId) => {
+    if (
+      id !== player.id &&
+      state.nations[id]?.alive &&
+      !areAlliedOrPartner(state, player.id, id) &&
+      !rivalPool.includes(id)
+    ) {
+      rivalPool.push(id);
+    }
+  };
+  for (const id of wars) pushRival(id);
+  for (const id of hostiles) pushRival(id);
+  for (const id of quickSlice) pushRival(id);
+  for (const id of others) pushRival(id);
+  for (const id of QUICK_MAJOR_IDS) pushRival(id);
+
+  return {
+    warCountryIds: wars,
+    hostileCountryIds: hostiles,
+    allyCountryIds: allies,
+    quickCountryIds: quickSlice,
+    cyberRivalIds: rivalPool.slice(0, 4),
+    topPowers: ranked,
+    maxCoalitionThreat: neighborThreat >= 25 ? neighborThreat : globalThreat,
+  };
 }
 
 export function CommandSidebar({
@@ -332,6 +466,8 @@ export function CommandSidebar({
   const [volunteerPage, setVolunteerPage] = useState(0);
   const [callAlliesPickerForId, setCallAlliesPickerForId] = useState<NationId | null>(null);
   const [ceasefirePickerForId, setCeasefirePickerForId] = useState<NationId | null>(null);
+  const [tradePickerForId, setTradePickerForId] = useState<NationId | null>(null);
+  const [tradeDeskFor, setTradeDeskFor] = useState<ResourceKey | null>(null);
 
   const visibleTab: CommandTabId = controlledTab ?? internalTab;
   const player = state.nations[state.playerNationId];
@@ -381,7 +517,6 @@ export function CommandSidebar({
         })
       : null;
 
-  const diploWindowEpoch = Math.floor(state.tick / 4);
   const {
     warCountryIds,
     hostileCountryIds,
@@ -390,127 +525,7 @@ export function CommandSidebar({
     cyberRivalIds,
     topPowers,
     maxCoalitionThreat,
-  } = useMemo(() => {
-    void diploWindowEpoch;
-    if (!player) {
-      return {
-        warCountryIds: [] as NationId[],
-        hostileCountryIds: [] as NationId[],
-        allyCountryIds: [] as NationId[],
-        quickCountryIds: [] as NationId[],
-        cyberRivalIds: [] as NationId[],
-        topPowers: [] as NationState[],
-        maxCoalitionThreat: 0,
-      };
-    }
-
-    const unitCountByNation: Record<NationId, number> = {};
-    for (const u of Object.values(state.units)) {
-      if (u.hp <= 0 || u.isInsurgent) continue;
-      unitCountByNation[u.nationId] = (unitCountByNation[u.nationId] ?? 0) + 1;
-    }
-
-    const aliveNations = Object.values(state.nations).filter((n) => n.alive);
-    const ranked = aliveNations
-      .map((n) => ({
-        nation: n,
-        score:
-          n.gdpB +
-          (unitCountByNation[n.id] ?? 0) * 180 +
-          n.dailyMilIC * 110 +
-          Math.min(2200, n.nuclearWarheads * 45),
-      }))
-      .sort((a, b) => b.score - a.score)
-      .slice(0, 4)
-      .map((r) => r.nation);
-
-    const dynamicNeighbors = getNationDynamicNeighbors(state, player.id);
-    const neighborSet = new Set<NationId>(dynamicNeighbors);
-    let neighborThreat = 0;
-    let globalThreat = 0;
-
-    const wars: NationId[] = [];
-    const hostiles: NationId[] = [];
-    const allies: NationId[] = [];
-    for (const n of aliveNations) {
-      if (n.id === player.id) continue;
-      if (areAtFullWar(state, player.id, n.id)) {
-        wars.push(n.id);
-        continue;
-      }
-      if (areInHostilities(state, player.id, n.id)) {
-        hostiles.push(n.id);
-        const t = n.relations[player.id]?.threat ?? 0;
-        if (t > globalThreat) globalThreat = t;
-        if (neighborSet.has(n.id) && t > neighborThreat) neighborThreat = t;
-        continue;
-      }
-
-      if (isFormalAlly(state, player.id, n.id)) {
-        allies.push(n.id);
-      } else {
-        const t = n.relations[player.id]?.threat ?? 0;
-        if (t > globalThreat) globalThreat = t;
-        if (neighborSet.has(n.id) && t > neighborThreat) neighborThreat = t;
-      }
-    }
-
-    const rankNationId = (a: NationId, b: NationId) =>
-      Number(state.nations[b]?.isMajor ?? 0) - Number(state.nations[a]?.isMajor ?? 0) ||
-      (state.nations[b]?.gdpB ?? 0) - (state.nations[a]?.gdpB ?? 0);
-
-    wars.sort(rankNationId);
-    hostiles.sort(rankNationId);
-    allies.sort(rankNationId);
-
-    const topAllies = allies.slice(0, 3);
-    const seen = new Set<NationId>([player.id, ...wars, ...hostiles, ...topAllies]);
-    const others: NationId[] = [];
-    for (const nb of dynamicNeighbors) {
-      if (!seen.has(nb) && state.nations[nb]?.alive) {
-        seen.add(nb);
-        others.push(nb);
-      }
-    }
-    for (const maj of QUICK_MAJOR_IDS) {
-      if (!seen.has(maj) && state.nations[maj]?.alive) {
-        seen.add(maj);
-        others.push(maj);
-      }
-    }
-
-    const quickSlice = others.slice(
-      0,
-      Math.max(2, 8 - wars.length - hostiles.length - topAllies.length),
-    );
-
-    const rivalPool: NationId[] = [];
-    const pushRival = (id: NationId) => {
-      if (
-        id !== player.id &&
-        state.nations[id]?.alive &&
-        !areAlliedOrPartner(state, player.id, id) &&
-        !rivalPool.includes(id)
-      ) {
-        rivalPool.push(id);
-      }
-    };
-    for (const id of wars) pushRival(id);
-    for (const id of hostiles) pushRival(id);
-    for (const id of quickSlice) pushRival(id);
-    for (const id of others) pushRival(id);
-    for (const id of QUICK_MAJOR_IDS) pushRival(id);
-
-    return {
-      warCountryIds: wars,
-      hostileCountryIds: hostiles,
-      allyCountryIds: allies,
-      quickCountryIds: quickSlice,
-      cyberRivalIds: rivalPool.slice(0, 4),
-      topPowers: ranked,
-      maxCoalitionThreat: neighborThreat >= 25 ? neighborThreat : globalThreat,
-    };
-  }, [player, state, diploWindowEpoch]);
+  } = summarizeDiplomacy(state, player);
 
   if (!player) return null;
 
@@ -625,9 +640,7 @@ export function CommandSidebar({
         : "neutral";
 
   const isGuaranteed = Boolean(target && player.relations[target.id]?.guarantee);
-  const activePact = target
-    ? (player.relations[target.id]?.resourcePact ?? target.relations[player.id]?.resourcePact)
-    : undefined;
+  const activeDeal = target ? player.relations[target.id]?.tradeDeal : undefined;
   const isFundingRebels = Boolean(target && player.relations[target.id]?.fundingSeparatists);
 
   const targetCoastal = target ? isNationCoastal(target.id) : false;
@@ -693,6 +706,21 @@ export function CommandSidebar({
 
   const ceasefirePickerOpen =
     Boolean(target) && ceasefirePickerForId === target?.id && (isHostile || isWar);
+  // One choice per resource: what the selected country would sell, and what it costs
+  const tradeChoices = target
+    ? RESOURCE_CARDS.map(({ key }) => ({
+        key,
+        quote: quoteTradeDeal(state, player.id, target.id, key),
+        verdict: evaluateDiploProposalAcceptance(state, player.id, target.id, "TRADE_PACT", key),
+      }))
+    : [];
+  const canTrade = tradeChoices.some((choice) => choice.verdict.accept);
+  // "None To Spare" says little on its own, so prefer any other reason
+  const noTradeReason =
+    tradeChoices.find((choice) => choice.verdict.reason !== "None To Spare")?.verdict.reason ??
+    "They Have No Surplus";
+  const tradePickerOpen =
+    Boolean(target) && tradePickerForId === target?.id && !activeDeal && canTrade;
 
   const targetWarNames: string[] = [];
   if (target) {
@@ -939,7 +967,7 @@ export function CommandSidebar({
               <div className="heg-section">
                 <div className="heg-subhead-row heg-subhead-top">
                   <span className="heg-mini-head">Resources &amp; Stockpiles</span>
-                  <span className="heg-mini-note">+ stockpiles · − drains</span>
+                  <span className="heg-mini-note">Pick one to trade</span>
                 </div>
                 <div className="heg-grid-3">
                   {RESOURCE_CARDS.map(({ key, label, outPenalty }) => {
@@ -952,10 +980,13 @@ export function CommandSidebar({
                     const fillPct = clamp(Math.round((stock / cap) * 100), 0, 100);
 
                     return (
-                      <div
+                      <button
+                        type="button"
                         key={key}
                         className="heg-res-card"
                         data-tone={tone}
+                        aria-expanded={tradeDeskFor === key}
+                        onClick={() => setTradeDeskFor(tradeDeskFor === key ? null : key)}
                         title={
                           isDepleted
                             ? `${label} depleted (0/${cap}, ${formatRate(net)}/d) — ${outPenalty}`
@@ -981,63 +1012,73 @@ export function CommandSidebar({
                             {isDepleted ? outPenalty : `/${cap}`}
                           </span>
                         </div>
-                      </div>
+                      </button>
                     );
                   })}
                 </div>
               </div>
 
-              <div className="heg-section">
-                <div className="heg-subhead-row heg-subhead-top">
-                  <span className="heg-mini-head">Tariffs</span>
-                  <span className="heg-mini-note">★{Math.round(player.politicalPower)} PP</span>
+              {tradeDeskFor ? (
+                <TradeDesk
+                  state={state}
+                  resource={tradeDeskFor}
+                  onClose={() => setTradeDeskFor(null)}
+                  onCommand={onCommand}
+                  onInspectNation={onInspectNation}
+                />
+              ) : (
+                <div className="heg-section">
+                  <div className="heg-subhead-row heg-subhead-top">
+                    <span className="heg-mini-head">Tariffs</span>
+                    <span className="heg-mini-note">★{Math.round(player.politicalPower)} PP</span>
+                  </div>
+                  <div className="heg-grid-3">
+                    {TARIFF_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.rate}
+                        type="button"
+                        className="heg-btn heg-btn-compact"
+                        aria-pressed={player.baseTariff === opt.rate}
+                        onClick={() => onCommand({ type: "SET_POLICY", baseTariff: opt.rate })}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="heg-grid-2">
+                    {(() => {
+                      const bondsCd = getDecreeCooldownDays(player, "WAR_BONDS", state.day);
+                      const mediaCd = getDecreeCooldownDays(player, "MEDIA_BLITZ", state.day);
+                      return (
+                        <>
+                          <button
+                            type="button"
+                            className="heg-btn heg-btn-compact"
+                            aria-disabled={bondsCd > 0 || undefined}
+                            onClick={() => {
+                              if (bondsCd > 0) return;
+                              onCommand({ type: "EXECUTIVE_DECREE", decree: "WAR_BONDS" });
+                            }}
+                          >
+                            {bondsCd > 0 ? `Bonds (${bondsCd}d)` : "War Bonds (+$45B)"}
+                          </button>
+                          <button
+                            type="button"
+                            className="heg-btn heg-btn-compact"
+                            aria-disabled={mediaCd > 0 || undefined}
+                            onClick={() => {
+                              if (mediaCd > 0) return;
+                              onCommand({ type: "EXECUTIVE_DECREE", decree: "MEDIA_BLITZ" });
+                            }}
+                          >
+                            {mediaCd > 0 ? `Media (${mediaCd}d)` : "Media (+Approval)"}
+                          </button>
+                        </>
+                      );
+                    })()}
+                  </div>
                 </div>
-                <div className="heg-grid-3">
-                  {TARIFF_OPTIONS.map((opt) => (
-                    <button
-                      key={opt.rate}
-                      type="button"
-                      className="heg-btn heg-btn-compact"
-                      aria-pressed={player.baseTariff === opt.rate}
-                      onClick={() => onCommand({ type: "SET_POLICY", baseTariff: opt.rate })}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
-                <div className="heg-grid-2">
-                  {(() => {
-                    const bondsCd = getDecreeCooldownDays(player, "WAR_BONDS", state.day);
-                    const mediaCd = getDecreeCooldownDays(player, "MEDIA_BLITZ", state.day);
-                    return (
-                      <>
-                        <button
-                          type="button"
-                          className="heg-btn heg-btn-compact"
-                          aria-disabled={bondsCd > 0 || undefined}
-                          onClick={() => {
-                            if (bondsCd > 0) return;
-                            onCommand({ type: "EXECUTIVE_DECREE", decree: "WAR_BONDS" });
-                          }}
-                        >
-                          {bondsCd > 0 ? `Bonds (${bondsCd}d)` : "War Bonds (+$45B)"}
-                        </button>
-                        <button
-                          type="button"
-                          className="heg-btn heg-btn-compact"
-                          aria-disabled={mediaCd > 0 || undefined}
-                          onClick={() => {
-                            if (mediaCd > 0) return;
-                            onCommand({ type: "EXECUTIVE_DECREE", decree: "MEDIA_BLITZ" });
-                          }}
-                        >
-                          {mediaCd > 0 ? `Media (${mediaCd}d)` : "Media (+Approval)"}
-                        </button>
-                      </>
-                    );
-                  })()}
-                </div>
-              </div>
+              )}
             </div>
           )}
         </div>
@@ -1990,9 +2031,9 @@ export function CommandSidebar({
                         Guaranteed
                       </span>
                     )}
-                    {activePact && (
+                    {activeDeal && (
                       <span className="heg-badge" data-tone="warning">
-                        {PACT_LABEL[activePact]} Pact
+                        Trade Deal
                       </span>
                     )}
                   </div>
@@ -2088,6 +2129,54 @@ export function CommandSidebar({
                         </div>
                       );
                     })()
+                  ) : tradePickerOpen ? (
+                    <div
+                      className="heg-vol-picker"
+                      role="region"
+                      aria-label={`Trade deal with ${target.name}`}
+                    >
+                      <div className="heg-vol-head">
+                        <button
+                          type="button"
+                          className="heg-back-pill"
+                          onClick={() => setTradePickerForId(null)}
+                        >
+                          <ArrowLeft size={12} aria-hidden="true" />
+                          <span>Back</span>
+                        </button>
+                        <span className="heg-mini-head">Daily Swap</span>
+                      </div>
+                      <div className="heg-vol-list">
+                        {tradeChoices.map(({ key, quote, verdict }) => (
+                          <button
+                            key={key}
+                            type="button"
+                            className="heg-vol-item"
+                            aria-disabled={!verdict.accept || undefined}
+                            onClick={() => {
+                              if (!verdict.accept) return;
+                              onCommand({
+                                type: "DIPLO_ACTION",
+                                targetNationId: target.id,
+                                action: "SIGN_RESOURCE_PACT",
+                                resource: key,
+                              });
+                              setTradePickerForId(null);
+                            }}
+                          >
+                            <span className="heg-vol-name">Get {RESOURCE_LABEL[key]}</span>
+                            {verdict.accept && quote.ok ? (
+                              <span className="heg-trade-terms">
+                                <span data-tone="teal">+{quote.gets.amount.toFixed(1)}</span>
+                                <span data-tone="amber">−{describeOffer(quote.gives)}</span>
+                              </span>
+                            ) : (
+                              <span className="heg-vol-meta">{verdict.reason}</span>
+                            )}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
                   ) : callAlliesPickerOpen ? (
                     <div className="heg-vol-picker" role="region" aria-label="Call allies to war">
                       <div className="heg-vol-head">
@@ -2286,12 +2375,6 @@ export function CommandSidebar({
                     <div className="heg-diplo-actions">
                       {(() => {
                         const escCheck = checkEscalateToTotalWar(state, player.id, target.id);
-                        const pactEval = evaluateDiploProposalAcceptance(
-                          state,
-                          player.id,
-                          target.id,
-                          "TRADE_PACT",
-                        );
                         const allyEval = evaluateDiploProposalAcceptance(
                           state,
                           player.id,
@@ -2471,46 +2554,33 @@ export function CommandSidebar({
                               Send Aid ($10B)
                             </button>
 
-                            {activePact ? (
+                            {activeDeal ? (
                               <button
                                 type="button"
                                 className="heg-btn heg-diplo-btn"
-                                aria-disabled={isConflict || isSanctioned || undefined}
-                                aria-pressed={!isConflict && !isSanctioned ? true : undefined}
-                                title={`Active ${PACT_LABEL[activePact]} Trade Pact`}
-                                onClick={() => {
-                                  if (isConflict || isSanctioned) return;
+                                aria-pressed={true}
+                                title={`End trade deal: ${describeTradeDeal(activeDeal)}`}
+                                onClick={() =>
                                   onCommand({
                                     type: "DIPLO_ACTION",
                                     targetNationId: target.id,
                                     action: "SIGN_RESOURCE_PACT",
-                                  });
-                                }}
+                                  })
+                                }
                               >
-                                Pact · {PACT_LABEL[activePact]}
+                                {`End · ${formatDealShort(activeDeal)}`}
                               </button>
                             ) : (
                               <button
                                 type="button"
                                 className="heg-btn heg-diplo-btn"
-                                aria-disabled={!pactEval.accept || undefined}
-                                title={
-                                  pactEval.accept
-                                    ? `Request Resource Trade Pact (Likely · ${pactEval.reason})`
-                                    : `Trade Pact Blocked: ${pactEval.reason}`
-                                }
+                                aria-disabled={!canTrade || undefined}
+                                title={canTrade ? "Choose a resource to buy" : `No deal: ${noTradeReason}`}
                                 onClick={() => {
-                                  if (!pactEval.accept) return;
-                                  onCommand({
-                                    type: "DIPLO_ACTION",
-                                    targetNationId: target.id,
-                                    action: "SIGN_RESOURCE_PACT",
-                                  });
+                                  if (canTrade) setTradePickerForId(target.id);
                                 }}
                               >
-                                {pactEval.accept
-                                  ? "Request Pact"
-                                  : `Pact · ${pactEval.reason}`}
+                                {canTrade ? "Trade Deal" : `Trade · ${noTradeReason}`}
                               </button>
                             )}
 

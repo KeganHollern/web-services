@@ -16,6 +16,7 @@ import {
   WORLD_CITIES,
 } from "../data/scenario-2024";
 import {
+  closeConflictsOfEliminatedNation,
   areAtFullWar,
   areHostileOrAtWar,
   canActorLaunchNuclear,
@@ -27,6 +28,7 @@ import {
   getWorldHighestNuclearDefcon,
   isInConflictZoneAoE,
 } from "./conflict";
+import { transferGridControl } from "./frontline";
 import {
   bearingRad,
   clamp,
@@ -48,12 +50,24 @@ import {
   getEffectiveLandOwnerAtPoint,
   getOceanBasinAt,
   isNationCoastal,
+  isLandSegmentClear,
   isNavigableWaterPoint,
+  isWaterSegmentClear,
   isPointOnLand,
   snapToNearestOcean,
   snapToNearestPermittedLand,
 } from "./nav";
+import { ensureOccupationRecord } from "./occupation";
 import { nextRandom } from "./prng";
+import {
+  digIn,
+  getAttackShare,
+  getExposure,
+  getFireShare,
+  getStrikeExposure,
+  getTrenchLevel,
+  MAX_ENTRENCHMENT,
+} from "./trenches";
 import type {
   CityId,
   CityState,
@@ -156,7 +170,6 @@ function ensureDeclaredWar(state: GameState, a: NationId, b: NationId): void {
     relation: -100,
     threat: 100,
     tariffExtra: prevAB?.tariffExtra ?? 0.5,
-    resourcePact: undefined,
     guarantee: false,
     advisorTier: 0,
     fundingOpposition: prevAB?.fundingOpposition ?? false,
@@ -171,7 +184,6 @@ function ensureDeclaredWar(state: GameState, a: NationId, b: NationId): void {
     relation: -100,
     threat: 100,
     tariffExtra: prevBA?.tariffExtra ?? 0.5,
-    resourcePact: undefined,
     guarantee: false,
     advisorTier: 0,
     fundingOpposition: prevBA?.fundingOpposition ?? false,
@@ -199,7 +211,6 @@ function endWarWithStance(
       relation,
       threat: Math.min(35, prev?.threat ?? 25),
       tariffExtra: 0,
-      resourcePact: prev?.resourcePact,
       guarantee: stance === "STRATEGIC_PARTNER" || stance === "ALLY",
       advisorTier: 0,
       fundingOpposition: false,
@@ -215,7 +226,6 @@ function endWarWithStance(
       relation,
       threat: Math.min(35, prev?.threat ?? 25),
       tariffExtra: 0,
-      resourcePact: prev?.resourcePact,
       guarantee: false,
       advisorTier: 0,
       fundingOpposition: false,
@@ -1288,6 +1298,20 @@ export function canNationBuildNuclearWarheads(nation: NationState | undefined): 
   );
 }
 
+/** Extra advantage an attacker needs before a fully dug-in unit gives any ground. */
+const TRENCH_HOLD = 0.4;
+/** Trenches lost per tick of being driven back, times how lopsided the fight is. */
+const TRENCH_LOSS_PER_PUSH = 0.01;
+/** War exhaustion (0..100) each fighting unit adds per tick. A long front takes most of a year to wear a country out. */
+const EXHAUSTION_PER_FIGHT = 0.014;
+/** Losses per tick for a unit in the open against an equal attacker. */
+const ORG_LOSS_PER_TICK = 1.7;
+const HP_LOSS_PER_TICK = 0.75;
+/** Replacements reach units in contact at this share of the normal recovery rate. */
+const CONTACT_REPLACEMENT_RATE = 0.35;
+/** A unit under assault gets almost no rest, so a concentrated attack can wear it down. */
+const ASSAULTED_REPLACEMENT_RATE = 0.05;
+
 export function spawnUnit(
   state: GameState,
   nationId: NationId,
@@ -1430,15 +1454,18 @@ const INITIAL_OOB_2024: Readonly<Record<NationId, readonly OobEntry[]>> = {
   ],
   RUS: [
     { type: "MECH_ARMOR", lon: 37.75, lat: 49.75, name: "1st Guards Tank Army (Kupiansk)", posture: "FRONTLINE" },
-    { type: "MECH_ARMOR", lon: 37.9, lat: 48.2, name: "Center Grouping (Pokrovsk Axis)", posture: "ATTACK" },
+    { type: "MECH_ARMOR", lon: 37.9, lat: 48.2, name: "Center Grouping (Pokrovsk Axis)", posture: "FRONTLINE" },
     { type: "MECH_ARMOR", lon: 38.25, lat: 49.0, name: "8th Combined Arms Army (Donbas)", posture: "FRONTLINE" },
     { type: "MECH_ARMOR", lon: 35.85, lat: 47.2, name: "58th Combined Arms Army (Zaporizhzhia)", posture: "FRONTLINE" },
     { type: "MECH_ARMOR", lon: 34.2, lat: 46.65, name: "Dnepr Army Grouping (Kherson)", posture: "FRONTLINE" },
+    { type: "MECH_ARMOR", lon: 38.7, lat: 47.95, name: "51st Combined Arms Army (Donetsk)", posture: "HOLD" },
+    { type: "MECH_ARMOR", lon: 37.2, lat: 47.2, name: "36th Combined Arms Army (Mariupol)", posture: "HOLD" },
+    { type: "MECH_ARMOR", lon: 35.7, lat: 51.45, name: "44th Army Corps (Kursk)", posture: "HOLD" },
     { type: "MECH_ARMOR", lon: 37.5, lat: 55.5, name: "2nd Taman Guards Motor Rifle Div" },
     { type: "MECH_ARMOR", lon: 68.5, lat: 55.1, name: "90th Guards Tank Div (Central MD / Urals)" },
     { type: "SPEC_OPS", lon: 39.2, lat: 51.7, name: "VDV 76th Guards Air Assault" },
     { type: "DRONE_SWARM", lon: 39.2, lat: 48.2, name: "Lancet / Geran-2 Frontline Regt" },
-    { type: "DRONE_SWARM", lon: 36.8, lat: 50.65, name: "Belgorod Autonomous UAV Wing" },
+    { type: "DRONE_SWARM", lon: 38.2, lat: 50.9, name: "Belgorod Autonomous UAV Wing" },
     { type: "STRIKE_WING", lon: 40.9, lat: 47.5, name: "4th Air Army Su-34/Su-35S Wing", airStance: "STRIKE" },
     { type: "STRIKE_WING", lon: 30.4, lat: 59.8, name: "6th Air Defense Fighter Wing", airStance: "CAP" },
     { type: "MISSILE_SUB", lon: 33.8, lat: 71.8, name: "K-560 Severodvinsk (Barents Patrol)" },
@@ -1458,6 +1485,8 @@ const INITIAL_OOB_2024: Readonly<Record<NationId, readonly OobEntry[]>> = {
     { type: "MECH_ARMOR", lon: 37.2, lat: 48.95, name: "3rd Separate Assault Brigade (Donbas)", posture: "FRONTLINE" },
     { type: "MECH_ARMOR", lon: 35.4, lat: 47.65, name: "128th Mountain Assault (Zaporizhzhia)", posture: "FRONTLINE" },
     { type: "MECH_ARMOR", lon: 34.85, lat: 48.55, name: "93rd Kholodnyi Yar Brigade (Dnipro)", posture: "HOLD" },
+    { type: "MECH_ARMOR", lon: 34.7, lat: 51.0, name: "82nd Air Assault Brigade (Sumy)", posture: "HOLD" },
+    { type: "MECH_ARMOR", lon: 36.3, lat: 47.95, name: "72nd Mechanized Brigade (Velyka Novosilka)", posture: "HOLD" },
     { type: "SPEC_OPS", lon: 33.75, lat: 47.15, name: "36th Marine / HUR Special Group", posture: "FRONTLINE" },
     { type: "MECH_ARMOR", lon: 30.55, lat: 50.45, name: "1st Presidential Brigade (Kyiv)" },
     { type: "DRONE_SWARM", lon: 36.15, lat: 48.65, name: "Birds of Magyar FPV Swarm Wing" },
@@ -1623,7 +1652,11 @@ export function seedInitialMilitary2024(state: GameState): void {
     if (!state.nations[nationId]) continue;
     for (const entry of entries) {
       const unit = spawnUnit(state, nationId, entry.type, { lon: entry.lon, lat: entry.lat }, entry.name);
-      if (entry.posture) unit.posture = entry.posture;
+      if (entry.posture) {
+        unit.posture = entry.posture;
+        // A posture in the order of battle marks a line held since long before the campaign starts
+        unit.entrenchment = MAX_ENTRENCHMENT;
+      }
       if (entry.emcon !== undefined) unit.emcon = entry.emcon;
       if (entry.airStance) unit.airStance = entry.airStance;
     }
@@ -2041,45 +2074,70 @@ export function estimateInterceptProbability(
   return clamp(1 - pSurvive, 0, 0.95);
 }
 
-function findNearestFriendlySuppliedCity(
-  state: GameState,
-  unit: UnitState,
-  minSafeDistFromEnemyKm = 55,
-): CityState | undefined {
-  let bestSafe: CityState | undefined;
-  let bestSafeDist = Infinity;
-  let bestFallback: CityState | undefined;
-  let bestFallbackDist = Infinity;
+/** A ground unit this worn out can no longer hold a line. */
+const EXHAUSTED_ORG = 14;
+/** Rested enough to count as fit for the line again. */
+const RESTED_ORG = 35;
+const THREAT_RADIUS_KM = 320;
+const FALLBACK_DISTANCES_KM = [60, 85, 115, 150] as const;
+const FALLBACK_TURNS_DEG = [0, 25, -25, 50, -50, 75, -75] as const;
 
-  const hostileGround = Object.values(state.units).filter(
+/** Closest a withdrawing unit may brush past an enemy where the road bends. */
+const WITHDRAW_MIN_GAP_KM = 75;
+
+/** Whether a unit in contact is on its way out: its destination lies on the far side from this enemy. */
+function isOrderedAwayFrom(unit: UnitState, foe: UnitState, gapKm: number, movesCloser: boolean): boolean {
+  if (unit.posture !== "RETREAT" && unit.posture !== "MOVE") return false;
+  if (movesCloser && gapKm < WITHDRAW_MIN_GAP_KM) return false;
+  const goal = unit.waypoints[unit.waypoints.length - 1];
+  if (!goal) return false;
+  const turn = normalizeAngleRad(bearingRad(unit.pos, goal) - bearingRad(unit.pos, foe.pos));
+  return Math.abs(turn) >= Math.PI / 2;
+}
+
+/** A short way back from the enemy over friendly ground, never past an enemy unit. Empty when there is none. */
+export function findFallbackPath(state: GameState, unit: UnitState): GeoPoint[] {
+  const foes = Object.values(state.units).filter(
     (u) =>
       UNIT_BLUEPRINTS[u.type].domain === "GROUND" &&
-      areHostileOrAtWar(state, unit.nationId, u.nationId),
+      areHostileOrAtWar(state, unit.nationId, u.nationId) &&
+      haversineKm(unit.pos, u.pos) < THREAT_RADIUS_KM,
   );
+  if (foes.length === 0) return [];
+  const getGapKm = (pt: GeoPoint): number => Math.min(...foes.map((foe) => haversineKm(foe.pos, pt)));
 
-  for (const city of Object.values(state.cities)) {
-    if (!areAllied(state, unit.nationId, city.controllerId)) continue;
-    if (!canLandUnitEnterPoint(state, unit.nationId, city.pos, city.countryId)) continue;
-    const d = haversineKm(unit.pos, city.pos);
-    if (city.supplyConnected >= 0.25 && d < bestFallbackDist) {
-      bestFallbackDist = d;
-      bestFallback = city;
-    }
-    if (city.supplyConnected < 0.35 || city.siegeProgress > 0.15) continue;
-    let safe = true;
-    for (const foe of hostileGround) {
-      if (fastTangentKm(city.pos.lon, city.pos.lat, foe.pos.lon, foe.pos.lat) < minSafeDistFromEnemyKm) {
-        safe = false;
-        break;
-      }
-    }
-    if (safe && d >= 25 && d < bestSafeDist) {
-      bestSafeDist = d;
-      bestSafe = city;
+  // Straight away from the enemy, near ones counting most
+  let east = 0;
+  let north = 0;
+  for (const foe of foes) {
+    const away = bearingRad(foe.pos, unit.pos);
+    const weight = 1 / Math.max(20, haversineKm(foe.pos, unit.pos)) ** 2;
+    east += Math.sin(away) * weight;
+    north += Math.cos(away) * weight;
+  }
+  const awayBrng = Math.atan2(east, north);
+
+  const startGapKm = getGapKm(unit.pos);
+  const ownIds = new Set([unit.id]);
+  const occupied = collectOccupiedFriendlyLandPoints(state, unit.nationId, unit.pos, ownIds, 320);
+  let bestPath: GeoPoint[] = [];
+  let bestGapKm = startGapKm + 15;
+  for (const distKm of FALLBACK_DISTANCES_KM) {
+    for (const turnDeg of FALLBACK_TURNS_DEG) {
+      const brng = awayBrng + (turnDeg * Math.PI) / 180;
+      const wanted = destinationGeo(unit.pos, brng, distKm);
+      const spot = findOpenLandSlotNear(state, unit.nationId, wanted, occupied, 46, brng, wanted, 60);
+      if (!spot || getGapKm(spot) <= bestGapKm) continue;
+      const owner = getEffectiveLandOwnerAtPoint(state, spot);
+      if (!owner || !areAllied(state, unit.nationId, owner)) continue;
+      const path = computeLandPath(state, unit.nationId, unit.pos, spot);
+      if (path.length === 0 || path.some((pt) => getGapKm(pt) < startGapKm - 5)) continue;
+      bestPath = path;
+      bestGapKm = getGapKm(spot);
+      if (bestGapKm > ZOC_GROUND_KM + 15) return bestPath;
     }
   }
-
-  return bestSafe ?? bestFallback;
+  return bestPath;
 }
 
 function evaluateCapitulations(state: GameState, candidateVictimIds: Set<NationId>): void {
@@ -2212,35 +2270,26 @@ function evaluateCapitulations(state: GameState, candidateVictimIds: Set<NationI
 
     if (annex) {
       for (const c of Object.values(state.cities)) {
-        if (c.countryId === victimId && (c.controllerId === victimId || enemies.includes(c.controllerId))) {
+        if (c.controllerId === victimId) {
           c.controllerId = victorId;
           c.siegeProgress = 0;
           c.siegeWedgesMask = 0;
           c.siegeAttackerId = undefined;
         }
       }
-      if (!victor.occupations[victimId]) {
-        victor.occupations[victimId] = {
-          originalOwnerId: victimId,
-          occupierId: victorId,
-          law: "MILITARY_GOVERNOR",
-          resistance: 38,
-          compliance: 15,
-          garrisonFulfillment: 0.7,
-          highResistanceDays: 0,
-          inExile: false,
-        };
-      }
+      ensureOccupationRecord(state, victorId, victimId);
       for (const u of Object.values(state.units)) {
         if (u.nationId === victimId) {
           delete state.units[u.id];
         }
       }
       victim.alive = false;
-      delete state.occupationGrids[victimId];
+      // Land already held by other countries stays theirs
+      transferGridControl(state, victimId, victimId, victorId);
       for (const enemyId of enemies) {
         endWarWithStance(state, enemyId, victimId, "NEUTRAL", -25, 1460);
       }
+      closeConflictsOfEliminatedNation(state, victimId);
       pushNews(
         state,
         "CONFLICT",
@@ -3028,11 +3077,12 @@ export function advanceContinuousMotion(state: GameState, dtHours: number): void
 
           // COMPLETELY HALT forward/lateral travel (< 105° of enemy or closing distance) unless retreating away!
           const isExplicitRetreatAway =
-            (unit.posture === "RETREAT" && !movesCloser) || (angleDiffDeg >= 105 && !movesCloser);
+            isOrderedAwayFrom(unit, zocContact.foe, zocContact.distKm, movesCloser) ||
+            (angleDiffDeg >= 105 && !movesCloser);
           if (!isExplicitRetreatAway) {
             unit.headingRad = interpolateHeadingRad(unit.headingRad, brngToFoe, dtHours);
             if (bp.domain === "GROUND") {
-              unit.entrenchment = Math.min(0.5, unit.entrenchment + 0.02 * dtScale);
+              digIn(unit, dtScale);
             }
             continue;
           }
@@ -3112,39 +3162,9 @@ export function advanceContinuousMotion(state: GameState, dtHours: number): void
                 }
               }
               const chordToNextKm = haversineKm(unit.pos, nextWp);
-              if (wpCrowded && chordToNextKm <= 210) {
-                let chordClear = true;
-                let prevSample = unit.pos;
-                for (let s = 1; s <= 4; s++) {
-                  const samplePt = s === 4 ? nextWp : slerpGeo(unit.pos, nextWp, s / 4);
-                  if (bp.domain === "NAVAL" || unit.atSea) {
-                    if (!isNavigableWaterPoint(samplePt)) {
-                      chordClear = false;
-                      break;
-                    }
-                  } else {
-                    if (!isValidLandUnitSpot(state, unit.nationId, samplePt)) {
-                      chordClear = false;
-                      break;
-                    }
-                    const o0 = getEffectiveLandOwnerAtPoint(state, prevSample);
-                    const o1 = getEffectiveLandOwnerAtPoint(state, samplePt);
-                    if (
-                      o0 &&
-                      o1 &&
-                      o0 !== o1 &&
-                      !canCrossLandTransition(state, unit.nationId, o0, o1, samplePt)
-                    ) {
-                      chordClear = false;
-                      break;
-                    }
-                  }
-                  prevSample = samplePt;
-                }
-                if (chordClear) {
-                  unit.waypoints.shift();
-                  continue;
-                }
+              if (wpCrowded && chordToNextKm <= 210 && isTravelLegClear(state, unit, nextWp)) {
+                unit.waypoints.shift();
+                continue;
               }
             }
           }
@@ -3203,7 +3223,7 @@ export function advanceContinuousMotion(state: GameState, dtHours: number): void
                   if (altLand && haversineKm(altLand, wp) > 6 && haversineKm(unit.pos, altLand) > 8) {
                     const directOk =
                       haversineKm(unit.pos, altLand) <= 130 &&
-                      isValidLandUnitSpot(state, unit.nationId, slerpGeo(unit.pos, altLand, 0.5));
+                      isTravelLegClear(state, unit, altLand);
                     if (directOk) {
                       unit.waypoints[0] = altLand;
                       wp = altLand;
@@ -3362,6 +3382,14 @@ export function advanceContinuousMotion(state: GameState, dtHours: number): void
             unit.atSea = true;
             unit.entrenchment = 0;
           } else if (
+            !unit.atSea &&
+            segDist <= 55 &&
+            !isValidLandUnitSpot(state, unit.nationId, unit.pos) &&
+            isValidLandUnitSpot(state, unit.nationId, wp)
+          ) {
+            // Started off permitted ground: let it walk the short way back instead of refusing every step
+            unit.entrenchment = 0;
+          } else if (
             unit.atSea &&
             segDist <= 55 &&
             isValidLandUnitSpot(state, unit.nationId, wp)
@@ -3431,7 +3459,20 @@ export function advanceContinuousMotion(state: GameState, dtHours: number): void
             if (recoveredPos) {
               stepped = { pos: recoveredPos, arrived: false };
               unit.headingRad = interpolateHeadingRad(unit.headingRad, recoveredBrng, dtHours);
-            } else if (unit.waypoints.length > 1 && segDist < 48) {
+            } else if (
+              !unit.atSea &&
+              isNavigableWaterPoint(stepped.pos) &&
+              !getCountryAtPoint(stepped.pos) &&
+              isWaterSegmentClear(unit.pos, wp)
+            ) {
+              // Standing on the bank of a carved strait with a sea lane straight to the next waypoint: re-embark
+              unit.atSea = true;
+              unit.entrenchment = 0;
+            } else if (
+              unit.waypoints.length > 1 &&
+              segDist < 48 &&
+              isTravelLegClear(state, unit, unit.waypoints[1])
+            ) {
               // Skip intermediate border-clipped waypoint and steer toward next leg
               unit.waypoints.shift();
               continue;
@@ -3476,7 +3517,11 @@ export function advanceContinuousMotion(state: GameState, dtHours: number): void
             }
             if (recoveredSea) {
               stepped = { pos: recoveredSea, arrived: false };
-            } else if (unit.waypoints.length > 1 && segDist < 58) {
+            } else if (
+              unit.waypoints.length > 1 &&
+              segDist < 58 &&
+              isTravelLegClear(state, unit, unit.waypoints[1])
+            ) {
               unit.waypoints.shift();
               continue;
             } else if (throttle.hoursSinceRecompute >= 0.5) {
@@ -3524,7 +3569,12 @@ export function advanceContinuousMotion(state: GameState, dtHours: number): void
             const brngToFoe = bearingRad(unit.pos, hitZoC.foe.pos);
             const angleDiffDeg = Math.abs(normalizeAngleRad(brngToWp - brngToFoe)) * (180 / Math.PI);
             const retreatingAway =
-              unit.posture === "RETREAT" ||
+              isOrderedAwayFrom(
+                unit,
+                hitZoC.foe,
+                hitZoC.distKm,
+                hitZoC.distKm < haversineKm(startPos, hitZoC.foe.pos),
+              ) ||
               (angleDiffDeg >= 105 && hitZoC.distKm > haversineKm(startPos, hitZoC.foe.pos));
             if (!retreatingAway) {
               unit.headingRad = interpolateHeadingRad(unit.headingRad, brngToFoe, dtHours);
@@ -3572,7 +3622,10 @@ export function advanceContinuousMotion(state: GameState, dtHours: number): void
               const nextWp = unit.waypoints[1];
               const curIsSea = !getCountryAtPoint(curWp) && isNavigableWaterPoint(curWp);
               const nextIsSea = !getCountryAtPoint(nextWp) && isNavigableWaterPoint(nextWp);
-              if (bp.domain === "NAVAL" || curIsSea === nextIsSea) {
+              if (
+                (bp.domain === "NAVAL" || curIsSea === nextIsSea) &&
+                isTravelLegClear(state, unit, nextWp)
+              ) {
                 unit.waypoints.shift();
               } else {
                 const rerouted = computePathForUnitToTarget(state, unit, finalGoal, excl);
@@ -3629,17 +3682,22 @@ export function advanceContinuousMotion(state: GameState, dtHours: number): void
         unit.posture = "HOLD";
       }
     } else if (bp.domain === "GROUND") {
-      unit.entrenchment = Math.min(0.5, unit.entrenchment + 0.04 * dtScale);
+      digIn(unit, dtScale);
     }
   }
 
   // 1b. Out-of-Combat Smooth Healing (fast-skipping 90%+ units already at full HP & ORG!)
   let suppliedFriendlyCities: CityState[] | null = null;
+  const assaultedIds = new Set<UnitId>();
+  for (const unit of allLiveUnits) {
+    if (unit.engagedWithId && unit.posture === "ATTACK") assaultedIds.add(unit.engagedWithId);
+  }
   for (let ui = 0; ui < allLiveUnits.length; ui++) {
     const unit = allLiveUnits[ui];
-    if (unit.hp <= 0 || unit.engagedWithId || unit.encircled || unit.supplyStock < 0.15) {
-      continue;
-    }
+    if (unit.hp <= 0 || unit.encircled || unit.supplyStock < 0.15) continue;
+    // Only ground units with a supply line get replacements while in contact
+    const inContact = Boolean(unit.engagedWithId);
+    if (inContact && (UNIT_BLUEPRINTS[unit.type].domain !== "GROUND" || unit.supplyStock < 0.35)) continue;
     if (unit.hp >= unit.maxHp && unit.org >= unit.maxOrg) {
       continue;
     }
@@ -3648,7 +3706,8 @@ export function advanceContinuousMotion(state: GameState, dtHours: number): void
     }
     const bp = UNIT_BLUEPRINTS[unit.type];
     const nation = state.nations[unit.nationId];
-    const supplyScale = 0.35 + 0.65 * clamp(unit.supplyStock, 0, 1);
+    const contactRate = assaultedIds.has(unit.id) ? ASSAULTED_REPLACEMENT_RATE : CONTACT_REPLACEMENT_RATE;
+    const supplyScale = (0.35 + 0.65 * clamp(unit.supplyStock, 0, 1)) * (inContact ? contactRate : 1);
 
     let cityBonus = 1.0;
     const nearDist = bp.domain === "NAVAL" ? 280 : 140;
@@ -3749,6 +3808,20 @@ function projectNonOpposingPushBearing(unit: UnitState, rawPushBrng: number): { 
     brng: normalizeAngleRad(goalBrng + side * (Math.PI * 0.5)),
     scale: 0.65,
   };
+}
+
+/** Conventional strikes only hurt the attacker's enemies and insurgents, never neutrals who happen to be nearby. */
+function isStrikeVictim(state: GameState, attackerId: NationId, unit: UnitState): boolean {
+  return unit.isInsurgent
+    ? !areAllied(state, attackerId, unit.nationId)
+    : areHostileOrAtWar(state, attackerId, unit.nationId);
+}
+
+/** Whether the unit can travel straight to `to` from where it stands, by the same rules its route was planned with. */
+function isTravelLegClear(state: GameState, unit: UnitState, to: GeoPoint): boolean {
+  return UNIT_BLUEPRINTS[unit.type].domain === "NAVAL" || unit.atSea
+    ? isWaterSegmentClear(unit.pos, to)
+    : isLandSegmentClear(state, unit.nationId, unit.pos, to);
 }
 
 function isLegalLandStep(state: GameState, unit: UnitState, cand: GeoPoint): boolean {
@@ -4370,8 +4443,9 @@ export function stepWarfareTick(
       if (hasTech(nat, "LOGISTICS_T2")) {
         power *= 1.14;
       }
-    } else if (u.posture === "ATTACK" || u.posture === "FRONTLINE") {
-      power *= 1.12;
+    } else {
+      if (u.posture === "ATTACK" || u.posture === "FRONTLINE") power *= 1.12;
+      power *= getAttackShare(u);
     }
 
     if (u.posture === "RETREAT") {
@@ -4395,6 +4469,11 @@ export function stepWarfareTick(
     return Math.max(2, power);
   };
 
+  const foeCounts = new Map<UnitId, number>();
+  for (const pair of engagedPairs.values()) {
+    for (const unit of pair) foeCounts.set(unit.id, (foeCounts.get(unit.id) ?? 0) + 1);
+  }
+
   for (const [uA, uB] of engagedPairs.values()) {
     const natA = state.nations[uA.nationId];
     const natB = state.nations[uB.nationId];
@@ -4417,9 +4496,9 @@ export function stepWarfareTick(
       supportUnitsPool,
     );
 
-    const atkA = computeGroundPower(uA, "ATTACK", regA);
+    const atkA = computeGroundPower(uA, "ATTACK", regA) * getFireShare(foeCounts.get(uA.id) ?? 1);
     const defA = computeGroundPower(uA, "DEFENSE", regA);
-    const atkB = computeGroundPower(uB, "ATTACK", regB);
+    const atkB = computeGroundPower(uB, "ATTACK", regB) * getFireShare(foeCounts.get(uB.id) ?? 1);
     const defB = computeGroundPower(uB, "DEFENSE", regB);
 
     const rollA = 0.92 + 0.16 * nextRandom(state.rngState);
@@ -4432,25 +4511,28 @@ export function stepWarfareTick(
     const apsB = hasTech(natB, "LOGISTICS_T2") ? 0.78 : 1.0;
 
     // Firm frontline attrition so lines hold solidly until broken by concentration, encirclement, or regional air/drone superiority
-    uB.org = Math.max(0, uB.org - clamp(2.4 * ratioAB * dtScale, 0.4, 8.2));
-    uB.hp = Math.max(0.5, uB.hp - clamp(1.05 * ratioAB * apsB * dtScale, 0.18, 4.2));
-    uA.org = Math.max(0, uA.org - clamp(2.4 * ratioBA * dtScale, 0.4, 8.2));
-    uA.hp = Math.max(0.5, uA.hp - clamp(1.05 * ratioBA * apsA * dtScale, 0.18, 4.2));
+    const exposedA = getExposure(uA, uB);
+    const exposedB = getExposure(uB, uA);
+    uB.org = Math.max(0, uB.org - clamp(ORG_LOSS_PER_TICK * ratioAB * dtScale, 0.3, 6) * exposedB);
+    uB.hp = Math.max(0.5, uB.hp - clamp(HP_LOSS_PER_TICK * ratioAB * apsB * dtScale, 0.12, 3) * exposedB);
+    uA.org = Math.max(0, uA.org - clamp(ORG_LOSS_PER_TICK * ratioBA * dtScale, 0.3, 6) * exposedA);
+    uA.hp = Math.max(0.5, uA.hp - clamp(HP_LOSS_PER_TICK * ratioBA * apsA * dtScale, 0.12, 3) * exposedA);
 
     uA.supplyStock = Math.max(0, uA.supplyStock - 0.015 * dtScale);
     uB.supplyStock = Math.max(0, uB.supplyStock - 0.015 * dtScale);
 
-    if (natA) natA.warExhaustion = clamp(natA.warExhaustion + 0.042 * ratioBA * dtScale, 0, 100);
-    if (natB) natB.warExhaustion = clamp(natB.warExhaustion + 0.042 * ratioAB * dtScale, 0, 100);
+    if (natA) natA.warExhaustion = clamp(natA.warExhaustion + EXHAUSTION_PER_FIGHT * ratioBA * dtScale, 0, 100);
+    if (natB) natB.warExhaustion = clamp(natB.warExhaustion + EXHAUSTION_PER_FIGHT * ratioAB * dtScale, 0, 100);
 
     // Smooth pushback along bearing from attacker to losing defender
     const netMomentum = ratioAB - ratioBA;
-    if (Math.abs(netMomentum) > 0.15) {
-      const winner = netMomentum > 0 ? uA : uB;
-      const loser = netMomentum > 0 ? uB : uA;
+    const winner = netMomentum > 0 ? uA : uB;
+    const loser = netMomentum > 0 ? uB : uA;
+    if (Math.abs(netMomentum) > 0.15 + TRENCH_HOLD * getTrenchLevel(loser)) {
       const winnerReg = netMomentum > 0 ? regA : regB;
       const pushMag = clamp(Math.abs(netMomentum), 0.15, 1.75);
-      let pushKm = (1.7 + 3.8 * pushMag) * dtScale * (0.85 + 0.15 * winnerReg.droneMult);
+      let pushKm =
+        (1.2 + 2.7 * pushMag) * dtScale * (0.85 + 0.15 * winnerReg.droneMult) * getExposure(loser, winner);
       if (hasTech(state.nations[winner.nationId], "DRONES_T4")) {
         pushKm *= 1.25;
       }
@@ -4478,7 +4560,7 @@ export function stepWarfareTick(
 
       if (validLoserPos) {
         loser.pos = validLoserPos;
-        loser.entrenchment = Math.max(0, loser.entrenchment - 0.03 * pushMag * dtScale);
+        loser.entrenchment = Math.max(0, loser.entrenchment - TRENCH_LOSS_PER_PUSH * pushMag * dtScale);
         markGridDirtyAt(state, loser.pos);
 
         if (winner.posture === "ATTACK" || winner.posture === "FRONTLINE") {
@@ -4666,7 +4748,9 @@ export function stepWarfareTick(
       continue;
     }
 
-    if (bp.domain === "GROUND" && unit.org < 14) {
+    if (unit.isExhausted && unit.org >= RESTED_ORG) delete unit.isExhausted;
+
+    if (bp.domain === "GROUND" && unit.org < EXHAUSTED_ORG) {
       if (unit.encircled) {
         // Encircled pocket surrender / shatter
         const prev = pocketShatterCountByNation.get(unit.nationId);
@@ -4684,36 +4768,15 @@ export function stepWarfareTick(
         continue;
       }
 
-      if (unit.posture !== "RETREAT") {
-        unit.posture = "RETREAT";
-        unit.targetCityId = undefined;
-        unit.targetUnitId = undefined;
-        let assignedRetreat = false;
-        const safeCity = findNearestFriendlySuppliedCity(state, unit, 55);
-        if (safeCity) {
-          const retreatPath = computeLandPath(state, unit.nationId, unit.pos, safeCity.pos);
-          if (retreatPath.length > 0) {
-            unit.waypoints = retreatPath;
-            assignedRetreat = true;
-          }
-        }
-        if (!assignedRetreat && unit.engagedWithId && state.units[unit.engagedWithId]) {
-          const awayBrng = bearingRad(state.units[unit.engagedWithId].pos, unit.pos);
-          for (const distKm of [120, 80, 45]) {
-            const rawFallback = destinationGeo(unit.pos, awayBrng, distKm);
-            const snappedFallback = snapToNearestPermittedLand(state, unit.nationId, rawFallback, 3);
-            const candidate = snappedFallback ? snappedFallback.point : rawFallback;
-            if (
-              isPointOnLand(candidate) &&
-              canLandUnitEnterPoint(state, unit.nationId, candidate)
-            ) {
-              const path = computeLandPath(state, unit.nationId, unit.pos, candidate);
-              if (path.length > 0) {
-                unit.waypoints = path;
-                break;
-              }
-            }
-          }
+      if (!unit.isExhausted) {
+        unit.isExhausted = true;
+        // Someone already ordered it out: leave that order alone
+        const isLeaving = unit.posture === "MOVE" && unit.waypoints.length > 0;
+        if (!isLeaving) {
+          unit.targetCityId = undefined;
+          unit.targetUnitId = undefined;
+          unit.waypoints = findFallbackPath(state, unit);
+          unit.posture = unit.waypoints.length > 0 ? "RETREAT" : "HOLD";
         }
       }
       continue;
@@ -4885,7 +4948,13 @@ export function stepWarfareTick(
         for (let k = 0; k < cityList.length; k++) {
           if (cityList[k].controllerId === prevControllerId) prevHeldCitiesCount += 1;
         }
-        city.controllerId = leadAttackerId;
+        // Taking back an ally's city frees it; it does not change flag
+        const homeNation = state.nations[city.countryId];
+        const isLiberation =
+          prevControllerId !== city.countryId &&
+          Boolean(homeNation?.alive) &&
+          (leadAttackerId === city.countryId || areAllied(state, leadAttackerId, city.countryId));
+        city.controllerId = isLiberation ? city.countryId : leadAttackerId;
         city.siegeProgress = 0;
         city.siegeWedgesMask = 0;
         city.siegeAttackerId = undefined;
@@ -4898,7 +4967,7 @@ export function stepWarfareTick(
           createdAtTick: state.tick,
           expiresAtTick: state.tick + 24,
           radiusKm: city.isCapital ? 155 : 100,
-          label: `${city.name.toUpperCase()} CAPTURED`,
+          label: `${city.name.toUpperCase()} ${isLiberation ? "LIBERATED" : "CAPTURED"}`,
         };
         state.impacts.push(impact);
         markGridDirtyAt(state, city.pos);
@@ -4938,22 +5007,11 @@ export function stepWarfareTick(
         }
 
         const attackerNation = state.nations[leadAttackerId];
-        if (attackerNation && leadAttackerId !== city.countryId) {
-          if (!attackerNation.occupations[city.countryId]) {
-            attackerNation.occupations[city.countryId] = {
-              originalOwnerId: city.countryId,
-              occupierId: leadAttackerId,
-              law: "MILITARY_GOVERNOR",
-              resistance: 30,
-              compliance: 12,
-              garrisonFulfillment: 0.65,
-              highResistanceDays: 0,
-              inExile: false,
-            };
-          }
-        }
+        if (!isLiberation) ensureOccupationRecord(state, leadAttackerId, city.countryId);
 
-        const victimNation = state.nations[city.countryId] ?? state.nations[prevControllerId];
+        const victimNation = isLiberation
+          ? state.nations[prevControllerId]
+          : (state.nations[city.countryId] ?? state.nations[prevControllerId]);
         if (victimNation) {
           const drop = city.isCapital ? 0.16 : clamp(0.03 + city.vp * 0.004, 0.03, 0.09);
           victimNation.warSupport = clamp(victimNation.warSupport - drop, 0.05, 1.0);
@@ -4962,9 +5020,11 @@ export function stepWarfareTick(
 
         const attName = attackerNation?.name ?? leadAttackerId;
         const vicName = state.nations[prevControllerId]?.name ?? prevControllerId;
-        const headline = city.isCapital
-          ? `${attName} forces capture ${city.name}, capital of ${vicName}!`
-          : `${attName} vanguard seizes ${city.name} after ${wedgeCount}-axis urban siege.`;
+        const headline = isLiberation
+          ? `${attName} forces liberate ${city.name} from ${vicName}.`
+          : city.isCapital
+            ? `${attName} forces capture ${city.name}, capital of ${vicName}!`
+            : `${attName} vanguard seizes ${city.name} after ${wedgeCount}-axis urban siege.`;
         pushNews(state, "CONFLICT", headline, city.pos, leadAttackerId);
 
         if (
@@ -5702,7 +5762,7 @@ export function stepWarfareTick(
           let bestTarget: UnitState | undefined;
           let bestDist = 115;
           for (const u of Object.values(state.units)) {
-            if (u.hp <= 0 || areAllied(state, strike.actorId, u.nationId)) continue;
+            if (u.hp <= 0 || !isStrikeVictim(state, strike.actorId, u)) continue;
             const d = haversineKm(strike.target, u.pos);
             if (d < bestDist) {
               bestDist = d;
@@ -5714,8 +5774,9 @@ export function stepWarfareTick(
             const droneT2 = hasTech(attackerNation, "DRONES_T2") ? 1.3 : 1.0;
             const isGround = UNIT_BLUEPRINTS[bestTarget.type].domain === "GROUND";
             const apsMod = isGround && hasTech(hitNat, "LOGISTICS_T2") ? 0.7 : 1.0;
-            const hpHit = (isGround ? 4.5 : 8.5) * precisionMult * droneT2 * apsMod;
-            bestTarget.org = Math.max(0, bestTarget.org - 7.5 * precisionMult * droneT2);
+            const exposure = getStrikeExposure(bestTarget);
+            const hpHit = (isGround ? 4.5 : 8.5) * precisionMult * droneT2 * apsMod * exposure;
+            bestTarget.org = Math.max(0, bestTarget.org - 7.5 * precisionMult * droneT2 * exposure);
             bestTarget.hp -= hpHit;
             if (bestTarget.hp <= 0) {
               markGridDirtyAt(state, bestTarget.pos);
@@ -5737,7 +5798,7 @@ export function stepWarfareTick(
         // Damage nearby hostile units within 125 km
         const nearbyHostiles: Array<{ unit: UnitState; dist: number; prio: number }> = [];
         for (const u of Object.values(state.units)) {
-          if (u.hp <= 0 || areAllied(state, strike.actorId, u.nationId)) continue;
+          if (u.hp <= 0 || !isStrikeVictim(state, strike.actorId, u)) continue;
           const d = haversineKm(strike.target, u.pos);
           if (d > 125) continue;
           const prio =
@@ -5773,7 +5834,8 @@ export function stepWarfareTick(
 
           const hitNat = state.nations[hitUnit.nationId];
           const hitBp = UNIT_BLUEPRINTS[hitUnit.type];
-          let dmg = baseStrikeDmg * splash;
+          const exposure = getStrikeExposure(hitUnit);
+          let dmg = baseStrikeDmg * splash * exposure;
           if (hitBp.domain === "GROUND") {
             dmg *= isAutoPlane ? 0.65 : 0.52;
             if (hasTech(hitNat, "LOGISTICS_T2")) {
@@ -5782,7 +5844,7 @@ export function stepWarfareTick(
           }
 
           hitUnit.hp -= dmg;
-          hitUnit.org = Math.max(0, hitUnit.org - (isAutoPlane ? 14 : 18) * splash * precisionMult);
+          hitUnit.org = Math.max(0, hitUnit.org - (isAutoPlane ? 14 : 18) * splash * precisionMult * exposure);
 
           if (hitUnit.hp <= 0) {
             const wasHighValue =
@@ -5810,7 +5872,7 @@ export function stepWarfareTick(
           let hitCity: CityState | undefined;
           let hitCityDist = 110;
           for (const city of Object.values(state.cities)) {
-            if (areAllied(state, strike.actorId, city.controllerId)) continue;
+            if (!areHostileOrAtWar(state, strike.actorId, city.controllerId)) continue;
             const d = haversineKm(strike.target, city.pos);
             if (d < hitCityDist) {
               hitCityDist = d;

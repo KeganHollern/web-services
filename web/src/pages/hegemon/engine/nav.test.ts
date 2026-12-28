@@ -269,11 +269,13 @@ describe("Land & Ocean Pathfinding and Sovereign Border Locks", () => {
     const atkAmphib = spawnUnit(stateAmphib, "USA", "MECH_ARMOR", havanaTarget, "Beach Invader");
     atkAmphib.amphibiousLandingTicks = 12;
     atkAmphib.org = 72;
+    atkAmphib.posture = "ATTACK";
     const defAmphib = spawnUnit(stateAmphib, "CUB", "MECH_ARMOR", { lon: -82.1, lat: 23.05 }, "Coastal Guard");
 
     const atkLand = spawnUnit(stateLand, "USA", "MECH_ARMOR", havanaTarget, "Inland Attacker");
     atkLand.amphibiousLandingTicks = 0;
     atkLand.org = 100;
+    atkLand.posture = "ATTACK";
     const defLand = spawnUnit(stateLand, "CUB", "MECH_ARMOR", { lon: -82.1, lat: 23.05 }, "Inland Guard");
 
     for (let t = 0; t < 8; t++) {
@@ -512,7 +514,6 @@ describe("Land & Ocean Pathfinding and Sovereign Border Locks", () => {
         occupierId: "POL",
         law: "LOCAL_AUTONOMY",
         resistance: 12,
-        compliance: 45,
         garrisonFulfillment: 1,
         highResistanceDays: 0,
         inExile: false,
