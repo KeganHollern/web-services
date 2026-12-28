@@ -6,6 +6,7 @@ export const MAIN_MENU = {
   joinMultiplayer: 'Join Multiplayer',
   settings: 'Settings',
   credits: 'Credits',
+  backToSite: '← Back to the website',
 } as const;
 
 /** The headings of the steps. A saved game goes through some of the same ones. */

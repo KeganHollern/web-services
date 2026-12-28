@@ -66,6 +66,7 @@ import {
 // selectors (mirrors PLANET_PANEL_TESTID etc.).
 export const LOBBY_ROOT_TESTID = 'lobby-root';
 export const LOBBY_BACK_TESTID = 'lobby-back';
+export const LOBBY_SITE_TESTID = 'lobby-site';
 
 // -----------------------------------------------------------------------------
 // Root menu (lobby.md).
@@ -144,6 +145,14 @@ const BUTTON_STYLE = [
   'cursor: pointer',
 ].join('; ');
 
+const SITE_LINK_STYLE = [
+  'align-self: center',
+  'padding: 4px 8px',
+  'font-size: 13px',
+  'color: rgba(200, 210, 224, 0.85)',
+  'text-decoration: none',
+].join('; ');
+
 // -----------------------------------------------------------------------------
 // Child views: the RootMenu + sub-flow components.
 // -----------------------------------------------------------------------------
@@ -182,6 +191,11 @@ function RootMenu(props: LobbyChildProps): JSX.Element {
           </button>
         `,
       )}
+      ${import.meta.env.BASE_URL === '/'
+        ? null // The game is the whole website, as with `pnpm dev`.
+        : (html`<a href="/" data-testid=${LOBBY_SITE_TESTID} style=${SITE_LINK_STYLE}>
+            ${MAIN_MENU.backToSite}
+          </a>` as unknown as JSX.Element)}
     </div>
   ` as unknown as JSX.Element;
 }

@@ -28,6 +28,8 @@ The code calls this part the lobby.
 
 The main menu has five entries: New Game, Load Save, Join Multiplayer, Settings and Credits.
 
+If the game lives under a path of a website, as on lystic.dev, there is also a link back to its home page.
+
 ```
 New Game ─► which game ─► side ─► single player or multiplayer ─┬─► difficulty ─► starts
                  │                                              └─► host, wait for the other player

@@ -13,6 +13,12 @@
     }
 }
 
+@media (prefers-reduced-motion: no-preference) {
+    html:has(.home) {
+        scroll-behavior: smooth;
+    }
+}
+
 .home-face {
     cursor: pointer;
 
@@ -114,6 +120,12 @@
             color: var(--red);
         }
     }
+}
+
+/* A jump here stops with the first game in the strip that is being read (use-reading.ts). */
+#games {
+    padding-block-start: 3rem;
+    scroll-margin-block-start: calc(70svh - 7rem - clamp(1.25rem, 3vw, 3.5rem));
 }
 
 .home-foot {
