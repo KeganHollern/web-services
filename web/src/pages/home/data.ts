@@ -10,6 +10,7 @@ export const words = [
     { id: "edit", name: "Editor", href: "/edit", art: "/art/editor.webp" },
     { id: "share", name: "Share", href: "/share", art: "/art/share.webp" },
     { id: "ping", name: "Ping", href: "/ping", art: "/art/ping.webp" },
+    { id: "hegemon", name: "Hegemon", href: "/hegemon", art: "/art/hegemon.webp" },
     {
         id: "projects",
         name: "Projects",

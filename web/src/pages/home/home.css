@@ -46,22 +46,23 @@
     display: flex;
     flex-wrap: wrap;
     justify-content: space-between;
+    column-gap: 0.25em;
     margin-block-start: 0.75rem;
-    font-size: 13.4vw;
+    font-size: 10.8vw;
     line-height: 1.02;
 
     a[data-on] {
         color: var(--red);
     }
 
-    /* Two rows on narrow screens: a line break after the third word. */
+    /* Two rows on narrow screens: a line break after the fourth word. */
     &::before {
         content: "";
         order: 1;
         flex-basis: 100%;
     }
 
-    li:nth-child(n + 4) {
+    li:nth-child(n + 5) {
         order: 2;
     }
 }
@@ -155,8 +156,9 @@
 
     .home-words {
         flex-wrap: nowrap;
+        column-gap: 0.35em;
         margin-block-start: 1rem;
-        font-size: 6.8vw;
+        font-size: 5.4vw;
 
         &::before {
             content: none;

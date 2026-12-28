@@ -1,0 +1,3120 @@
+// Free-map smooth frontline & multi-modal operational supply / encirclement engine for HEGEMON.
+// Uses persistent simplex territory grids, compact quartic radial kernels, urban hold anchors,
+// exact-topology Marching Squares + 2-pass Chaikin corner-cutting, and multi-modal supply BFS.
+
+import {
+  COUNTRY_GEOM_BY_ID,
+  UNIT_BLUEPRINTS,
+  WORLD_COUNTRIES,
+  type WorldCountryGeometry,
+} from "../data/scenario-2024";
+import {
+  areAtFullWar,
+  areHostileOrAtWar,
+  areInHostilities,
+  canEnterHostileLandAtPoint,
+  getBaseTerritorySovereign,
+  getEffectiveCountrySovereign,
+} from "./conflict";
+import {
+  clamp,
+  clampLat,
+  fastTangentKm,
+  haversineKm,
+  normalizeLon,
+  pointInMultiPolygon,
+} from "./geo";
+import { getCountryAtPoint } from "./nav";
+import type {
+  CityId,
+  CityState,
+  GameState,
+  GeoPoint,
+  NationId,
+  OccupationContourSnapshot,
+  SerializedOccupationGrid,
+  UnitState,
+} from "./types";
+
+const DEG2RAD = Math.PI / 180;
+const KM_PER_DEG_LAT = 111.32;
+
+// ---------------------------------------------------------------------------
+// Static Spatial Metadata & Caches (derived lazily from immutable world data)
+// ---------------------------------------------------------------------------
+
+interface BorderContactEdge {
+  readonly bIdx: number;
+  readonly owner: NationId;
+}
+
+interface GridStaticMeta {
+  readonly key: string;
+  readonly dLon: number;
+  readonly dLat: number;
+  readonly cellSizeKm: number;
+  /** For landMask === 0 cells touching >= 1 land cell: sovereign owner at cell center, or null for open water. */
+  readonly borderOwner: readonly (NationId | null | undefined)[];
+  /** True for landMask === 1 cells that touch at least one open-water (borderOwner === null) neighbor. */
+  readonly isCoastalLandCell: Uint8Array;
+  /** Pre-indexed foreign-border neighbor cells for each land cell (empty on interior land cells). */
+  readonly landBorderContacts: ReadonlyArray<readonly BorderContactEdge[]>;
+}
+
+const GRID_STATIC_CACHE = new Map<string, GridStaticMeta>();
+const CITY_COASTAL_CACHE = new Map<CityId, boolean>();
+const COUNTRY_POLY_BBOXES = new Map<NationId, Float64Array>();
+const UNIT_COUNTRY_CACHE = new Map<string, { lon: number; lat: number; countryId: NationId | null }>();
+
+const NEIGHBOR_DX = [-1, 0, 1, -1, 1, -1, 0, 1] as const;
+const NEIGHBOR_DY = [-1, -1, -1, 0, 0, 1, 1, 1] as const;
+
+function getCountryPolyBboxes(geom: WorldCountryGeometry): Float64Array {
+  let boxes = COUNTRY_POLY_BBOXES.get(geom.id);
+  if (boxes) return boxes;
+  const polys = geom.polygons;
+  boxes = new Float64Array(polys.length * 4);
+  for (let p = 0; p < polys.length; p++) {
+    const outer = polys[p][0];
+    let minX = 180;
+    let minY = 90;
+    let maxX = -180;
+    let maxY = -90;
+    if (outer) {
+      for (let i = 0; i < outer.length; i++) {
+        const x = outer[i][0];
+        const y = outer[i][1];
+        if (x < minX) minX = x;
+        if (y < minY) minY = y;
+        if (x > maxX) maxX = x;
+        if (y > maxY) maxY = y;
+      }
+    }
+    const off = p * 4;
+    boxes[off] = minX;
+    boxes[off + 1] = minY;
+    boxes[off + 2] = maxX;
+    boxes[off + 3] = maxY;
+  }
+  COUNTRY_POLY_BBOXES.set(geom.id, boxes);
+  return boxes;
+}
+
+// ---------------------------------------------------------------------------
+// 1. Fast Country Picking at Arbitrary Geo Coordinates
+// ---------------------------------------------------------------------------
+
+function isPointInCountry(lon: number, lat: number, geom: WorldCountryGeometry): boolean {
+  const bbox = geom.bbox;
+  if (lat < bbox[1] || lat > bbox[3] || lon < bbox[0] || lon > bbox[2]) {
+    return false;
+  }
+  const polys = geom.polygons;
+  if (polys.length <= 1) {
+    return pointInMultiPolygon(lon, lat, polys);
+  }
+  const subBoxes = getCountryPolyBboxes(geom);
+  for (let p = 0; p < polys.length; p++) {
+    const off = p * 4;
+    if (lat < subBoxes[off + 1] || lat > subBoxes[off + 3] || lon < subBoxes[off] || lon > subBoxes[off + 2]) {
+      continue;
+    }
+    if (pointInMultiPolygon(lon, lat, [polys[p]])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Fast O(1) interior raster + boundary polygon check via `getCountryAtPoint`
+ * so map clicks, grid borders, and unit spatial queries pick exact sovereign territories.
+ */
+export function findCountryAtGeo(pos: GeoPoint): NationId | null {
+  return getCountryAtPoint(pos);
+}
+
+/**
+ * Fast country lookup for a unit by checking cached position, previous country, own nation & neighbors first,
+ * falling back to full `WORLD_COUNTRIES` scan and a 22 km coastal beachhead snap for ground units.
+ */
+function findUnitCountryFast(
+  unitId: string,
+  pos: GeoPoint,
+  _hintNationId: NationId,
+  snapCoastalGround: boolean,
+): NationId | null {
+  const lon = normalizeLon(pos.lon);
+  const lat = pos.lat;
+
+  const prev = UNIT_COUNTRY_CACHE.get(unitId);
+  if (prev && Math.abs(prev.lon - lon) < 1e-5 && Math.abs(prev.lat - lat) < 1e-5) {
+    return prev.countryId;
+  }
+
+  // O(1) interior raster + boundary polygon lookup via nav grid!
+  let found = getCountryAtPoint({ lon, lat });
+
+  if (found === null && snapCoastalGround) {
+    // Coarse Natural Earth coastlines can leave coastal/amphibious ground brigades 5-20 km offshore.
+    const dLat = 0.18;
+    const cosLat = Math.max(0.2, Math.cos(lat * DEG2RAD));
+    const dLon = 0.18 / cosLat;
+    const offsets: readonly [number, number][] = [
+      [dLon, 0],
+      [-dLon, 0],
+      [0, dLat],
+      [0, -dLat],
+    ];
+    for (let i = 0; i < offsets.length; i++) {
+      const near = getCountryAtPoint({
+        lon: normalizeLon(lon + offsets[i][0]),
+        lat: clampLat(lat + offsets[i][1]),
+      });
+      if (near !== null) {
+        found = near;
+        break;
+      }
+    }
+  }
+
+  if (UNIT_COUNTRY_CACHE.size > 4096) {
+    UNIT_COUNTRY_CACHE.clear();
+  }
+  UNIT_COUNTRY_CACHE.set(unitId, { lon, lat, countryId: found });
+  return found;
+}
+
+function isCityCoastal(city: CityState): boolean {
+  const cached = CITY_COASTAL_CACHE.get(city.id);
+  if (cached !== undefined) return cached;
+
+  const lat = city.pos.lat;
+  const lon = normalizeLon(city.pos.lon);
+  const cosLat = Math.max(0.2, Math.cos(lat * DEG2RAD));
+  const rLat = 0.34; // ~38 km
+  const rLon = 0.34 / cosLat;
+
+  let coastal = false;
+  for (let i = 0; i < 8; i++) {
+    const ang = (i * Math.PI) / 4;
+    const sampleLon = normalizeLon(lon + Math.cos(ang) * rLon);
+    const sampleLat = clampLat(lat + Math.sin(ang) * rLat);
+    if (findCountryAtGeo({ lon: sampleLon, lat: sampleLat }) === null) {
+      coastal = true;
+      break;
+    }
+  }
+  CITY_COASTAL_CACHE.set(city.id, coastal);
+  return coastal;
+}
+
+// ---------------------------------------------------------------------------
+// Diplomatic Helpers
+// ---------------------------------------------------------------------------
+
+function areNationsAtWar(state: GameState, a: NationId, b: NationId): boolean {
+  return areHostileOrAtWar(state, a, b);
+}
+
+function isCountryAtWar(state: GameState, countryId: NationId): boolean {
+  const nation = state.nations[countryId];
+  if (nation) {
+    const peers = Object.keys(nation.relations);
+    for (let i = 0; i < peers.length; i++) {
+      const st = nation.relations[peers[i]]?.stance;
+      if (st === "DECLARED_WAR" || st === "PROXY_HOSTILITY") {
+        return true;
+      }
+    }
+  }
+  const allIds = Object.keys(state.nations);
+  for (let i = 0; i < allIds.length; i++) {
+    const other = state.nations[allIds[i]];
+    if (!other || other.id === countryId) continue;
+    const st = other.relations[countryId]?.stance;
+    if (st === "DECLARED_WAR" || st === "PROXY_HOSTILITY") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function buildCountriesAtWarSet(state: GameState): Set<NationId> {
+  const atWar = new Set<NationId>();
+  const allIds = Object.keys(state.nations);
+  for (let i = 0; i < allIds.length; i++) {
+    const idA = allIds[i];
+    const nation = state.nations[idA];
+    if (!nation) continue;
+    const peers = Object.keys(nation.relations);
+    for (let j = 0; j < peers.length; j++) {
+      const idB = peers[j];
+      const st = nation.relations[idB]?.stance;
+      if (st === "DECLARED_WAR" || st === "PROXY_HOSTILITY") {
+        atWar.add(idA);
+        atWar.add(idB);
+      }
+    }
+  }
+  return atWar;
+}
+
+function areAlliedOrSame(state: GameState, a: NationId, b: NationId): boolean {
+  const sa = getBaseTerritorySovereign(state, a);
+  const sb = getBaseTerritorySovereign(state, b);
+  if (sa === sb) return true;
+  if (areNationsAtWar(state, sa, sb)) return false;
+  const na = state.nations[sa];
+  const nb = state.nations[sb];
+  if (!na || !nb) return false;
+  if (na.puppetOf === sb || nb.puppetOf === sa) return true;
+  if (na.puppetOf !== undefined && na.puppetOf === nb.puppetOf) return true;
+  const sAB = na.relations[sb]?.stance;
+  const sBA = nb.relations[sa]?.stance;
+  return sAB === "ALLY" || sBA === "ALLY";
+}
+
+function areFriendlyForSupply(
+  state: GameState,
+  unitNationId: NationId,
+  hubControllerId: NationId,
+  atWarSet?: ReadonlySet<NationId>,
+): boolean {
+  const su = getBaseTerritorySovereign(state, unitNationId);
+  const sh = getBaseTerritorySovereign(state, hubControllerId);
+  if (areAlliedOrSame(state, su, sh)) return true;
+  if (areNationsAtWar(state, su, sh)) return false;
+  const nu = state.nations[su];
+  const nh = state.nations[sh];
+  if (!nu || !nh) return false;
+  const sUH = nu.relations[sh]?.stance;
+  const sHU = nh.relations[su]?.stance;
+  if (sUH === "STRATEGIC_PARTNER" || sHU === "STRATEGIC_PARTNER") {
+    if (atWarSet) {
+      return atWarSet.has(su) && atWarSet.has(sh);
+    }
+    return isCountryAtWar(state, unitNationId) && isCountryAtWar(state, hubControllerId);
+  }
+  return false;
+}
+
+function nationHasTech(state: GameState, nationId: NationId, techId: string): boolean {
+  const techs = state.nations[nationId]?.researchedTechs;
+  return techs !== undefined && techs.includes(techId);
+}
+
+// ---------------------------------------------------------------------------
+// 2. Occupation Grid Instantiation & Static Border Metadata
+// ---------------------------------------------------------------------------
+
+function computeClampedCountryBbox(
+  state: GameState,
+  countryId: NationId,
+  geom: WorldCountryGeometry,
+): [number, number, number, number] {
+  let minLon = geom.bbox[0];
+  let minLat = geom.bbox[1];
+  let maxLon = geom.bbox[2];
+  let maxLat = geom.bbox[3];
+
+  if (countryId === "RUS") {
+    // Main Eurasia clamp avoids -180..+180 antimeridian stretch across empty ocean.
+    minLon = 27;
+    maxLon = 180;
+    minLat = 41;
+    maxLat = 78;
+    const units = Object.values(state.units);
+    for (let i = 0; i < units.length; i++) {
+      const u = units[i];
+      if (u.hp <= 0 || UNIT_BLUEPRINTS[u.type].frontlineWeight <= 0) continue;
+      if (!u.isInsurgent && !areNationsAtWar(state, u.nationId, "RUS")) continue;
+      const lon = normalizeLon(u.pos.lon);
+      const lat = u.pos.lat;
+      // Include Kaliningrad if combat actively reaches it while keeping Eurasia crisp.
+      if (lon >= 19 && lon < 27 && lat >= 53.5 && lat <= 56 && isPointInCountry(lon, lat, geom)) {
+        minLon = Math.min(minLon, 19.2);
+      }
+    }
+    for (const c of Object.values(state.cities)) {
+      if (c.countryId === "RUS" && c.controllerId !== "RUS" && c.pos.lon >= 19 && c.pos.lon < 27) {
+        minLon = Math.min(minLon, 19.2);
+        break;
+      }
+    }
+  } else if (countryId === "USA") {
+    // Continental USA unless ground combat occurs in Alaska / Hawaii.
+    minLon = -126;
+    maxLon = -66;
+    minLat = 24;
+    maxLat = 50;
+    const units = Object.values(state.units);
+    for (let i = 0; i < units.length; i++) {
+      const u = units[i];
+      if (u.hp <= 0 || UNIT_BLUEPRINTS[u.type].frontlineWeight <= 0) continue;
+      if (!u.isInsurgent && !areNationsAtWar(state, u.nationId, "USA")) continue;
+      const lon = normalizeLon(u.pos.lon);
+      const lat = u.pos.lat;
+      if ((lon < -126 || lon > -66 || lat < 24 || lat > 50) && isPointInCountry(lon, lat, geom)) {
+        minLon = Math.min(minLon, lon - 2.5);
+        maxLon = Math.max(maxLon, lon + 2.5);
+        minLat = Math.min(minLat, lat - 2.0);
+        maxLat = Math.max(maxLat, lat + 2.0);
+      }
+    }
+    minLon = Math.max(geom.bbox[0], minLon);
+    maxLon = Math.min(geom.bbox[2], maxLon);
+    minLat = Math.max(geom.bbox[1], minLat);
+    maxLat = Math.min(geom.bbox[3], maxLat);
+  } else if (countryId === "FRA") {
+    // Metropolitan France unless hostile ground units fight in French Guiana.
+    let guianaActive = false;
+    const units = Object.values(state.units);
+    for (let i = 0; i < units.length; i++) {
+      const u = units[i];
+      if (u.hp <= 0 || UNIT_BLUEPRINTS[u.type].frontlineWeight <= 0) continue;
+      if (!u.isInsurgent && !areNationsAtWar(state, u.nationId, "FRA")) continue;
+      const lon = normalizeLon(u.pos.lon);
+      if (lon < -20 && isPointInCountry(lon, u.pos.lat, geom)) {
+        guianaActive = true;
+        break;
+      }
+    }
+    if (!guianaActive) {
+      minLon = -5.2;
+      maxLon = 10.0;
+      minLat = 41.2;
+      maxLat = 51.5;
+    }
+  } else if (countryId === "FJI") {
+    // Avoid -180..+180 wrap on Fiji.
+    minLon = 177.0;
+    maxLon = 180.0;
+    minLat = -18.6;
+    maxLat = -15.8;
+  }
+
+  const rawSpanLon = Math.max(0.4, maxLon - minLon);
+  const rawSpanLat = Math.max(0.4, maxLat - minLat);
+  const padLon = Math.max(0.18, rawSpanLon * 0.045);
+  const padLat = Math.max(0.18, rawSpanLat * 0.045);
+
+  return [
+    Math.max(-180, minLon - padLon),
+    Math.max(-85, minLat - padLat),
+    Math.min(180, maxLon + padLon),
+    Math.min(85, maxLat + padLat),
+  ];
+}
+
+function registerFactionOnGrid(grid: SerializedOccupationGrid, factionId: NationId): number[] {
+  let arr = grid.weights[factionId];
+  if (!arr) {
+    arr = new Array<number>(grid.width * grid.height).fill(0);
+    grid.weights[factionId] = arr;
+  }
+  if (!grid.factions.includes(factionId)) {
+    grid.factions.push(factionId);
+  }
+  return arr;
+}
+
+function getGridStaticMeta(grid: SerializedOccupationGrid): GridStaticMeta {
+  const key = `${grid.countryId}:${grid.width}x${grid.height}:${grid.minLon.toFixed(3)},${grid.minLat.toFixed(3)},${grid.maxLon.toFixed(3)},${grid.maxLat.toFixed(3)}`;
+  const existing = GRID_STATIC_CACHE.get(key);
+  if (existing) return existing;
+
+  const { width, height, minLon, maxLon, minLat, maxLat, landMask } = grid;
+  const total = width * height;
+  const dLon = (maxLon - minLon) / width;
+  const dLat = (maxLat - minLat) / height;
+  const midLat = 0.5 * (minLat + maxLat);
+  const cosMid = Math.max(0.2, Math.cos(midLat * DEG2RAD));
+  const cellKmX = dLon * cosMid * KM_PER_DEG_LAT;
+  const cellKmY = dLat * KM_PER_DEG_LAT;
+  const cellSizeKm = Math.sqrt(0.5 * (cellKmX * cellKmX + cellKmY * cellKmY));
+
+  const borderOwner = new Array<NationId | null | undefined>(total).fill(undefined);
+  const isCoastalLandCell = new Uint8Array(total);
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = y * width + x;
+      if (landMask[idx] === 1) continue;
+
+      let touchesLand = false;
+      for (let d = 0; d < 8; d++) {
+        const nx = x + NEIGHBOR_DX[d];
+        const ny = y + NEIGHBOR_DY[d];
+        if (nx >= 0 && nx < width && ny >= 0 && ny < height && landMask[ny * width + nx] === 1) {
+          touchesLand = true;
+          break;
+        }
+      }
+      if (!touchesLand) continue;
+
+      const lon = minLon + (x + 0.5) * dLon;
+      const lat = minLat + (y + 0.5) * dLat;
+      const owner = findCountryAtGeo({ lon, lat });
+      borderOwner[idx] = owner === grid.countryId ? null : owner;
+    }
+  }
+
+  const EMPTY_CONTACTS: readonly BorderContactEdge[] = [];
+  const landBorderContacts: Array<readonly BorderContactEdge[]> = new Array(total).fill(EMPTY_CONTACTS);
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = y * width + x;
+      if (landMask[idx] !== 1) continue;
+      let coastal = false;
+      let contacts: BorderContactEdge[] | null = null;
+      for (let d = 0; d < 8; d++) {
+        const nx = x + NEIGHBOR_DX[d];
+        const ny = y + NEIGHBOR_DY[d];
+        if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
+        const nIdx = ny * width + nx;
+        if (landMask[nIdx] === 0) {
+          const bOwner = borderOwner[nIdx];
+          if (bOwner === null) {
+            coastal = true;
+          } else if (bOwner) {
+            if (!contacts) contacts = [];
+            contacts.push({ bIdx: nIdx, owner: bOwner });
+          }
+        }
+      }
+      if (coastal) isCoastalLandCell[idx] = 1;
+      if (contacts) landBorderContacts[idx] = contacts;
+    }
+  }
+
+  const meta: GridStaticMeta = {
+    key,
+    dLon,
+    dLat,
+    cellSizeKm,
+    borderOwner,
+    isCoastalLandCell,
+    landBorderContacts,
+  };
+  GRID_STATIC_CACHE.set(key, meta);
+  return meta;
+}
+
+function buildOccupationGridForBounds(
+  countryId: NationId,
+  geom: WorldCountryGeometry,
+  bounds: readonly [number, number, number, number],
+): SerializedOccupationGrid {
+  const [minLon, minLat, maxLon, maxLat] = bounds;
+  const midLat = 0.5 * (minLat + maxLat);
+  const cosMid = Math.max(0.25, Math.cos(midLat * DEG2RAD));
+  const spanLonKm = Math.max(10, (maxLon - minLon) * cosMid * KM_PER_DEG_LAT);
+  const spanLatKm = Math.max(10, (maxLat - minLat) * KM_PER_DEG_LAT);
+
+  let width: number;
+  let height: number;
+  if (spanLonKm >= spanLatKm) {
+    width = clamp(Math.round(spanLonKm / 20), 24, 64);
+    height = clamp(Math.round(width * (spanLatKm / spanLonKm)), 24, 64);
+  } else {
+    height = clamp(Math.round(spanLatKm / 20), 24, 64);
+    width = clamp(Math.round(height * (spanLonKm / spanLatKm)), 24, 64);
+  }
+
+  const total = width * height;
+  const landMask = new Array<number>(total).fill(0);
+  const coreWeights = new Array<number>(total).fill(0);
+  const dLon = (maxLon - minLon) / width;
+  const dLat = (maxLat - minLat) / height;
+
+  let landCount = 0;
+  for (let y = 0; y < height; y++) {
+    const lat = minLat + (y + 0.5) * dLat;
+    for (let x = 0; x < width; x++) {
+      const lon = minLon + (x + 0.5) * dLon;
+      // Fast O(1) nav-grid interior check (94% of cells) with exact polygon fallback
+      const hitOwner = getCountryAtPoint({ lon, lat });
+      if (hitOwner === countryId || (hitOwner === null && isPointInCountry(lon, lat, geom))) {
+        const idx = y * width + x;
+        landMask[idx] = 1;
+        coreWeights[idx] = 1.0;
+        landCount++;
+      }
+    }
+  }
+
+  // Fallback for micro-islands narrower than cell spacing: anchor at labelPos.
+  if (landCount === 0) {
+    const lx = clamp(Math.floor((geom.labelPos[0] - minLon) / dLon), 0, width - 1);
+    const ly = clamp(Math.floor((geom.labelPos[1] - minLat) / dLat), 0, height - 1);
+    const idx = ly * width + lx;
+    landMask[idx] = 1;
+    coreWeights[idx] = 1.0;
+  }
+
+  return {
+    countryId,
+    width,
+    height,
+    minLon,
+    maxLon,
+    minLat,
+    maxLat,
+    landMask,
+    factions: [countryId],
+    weights: { [countryId]: coreWeights },
+    cachedContours: [],
+    dirty: false,
+  };
+}
+
+/**
+ * Ensures an occupation grid exists for `countryId` when conflict or occupation occurs.
+ * Countries at peace with no foreign occupation need zero grid until instantiated.
+ */
+export function ensureOccupationGrid(
+  state: GameState,
+  countryId: NationId,
+): SerializedOccupationGrid | null {
+  const geom = COUNTRY_GEOM_BY_ID[countryId];
+  if (!geom) return null;
+
+  const existing = state.occupationGrids[countryId];
+
+  if (existing) {
+    // Only scan units for dynamic Alaska/Guiana/Kaliningrad expansion on the 3 multi-theater powers
+    if (countryId !== "RUS" && countryId !== "USA" && countryId !== "FRA") {
+      registerFactionOnGrid(existing, countryId);
+      return existing;
+    }
+    const desiredBounds = computeClampedCountryBbox(state, countryId, geom);
+    // Expand dynamically if USA/FRA/RUS combat spreads outside initial clamped sub-theater.
+    const needsExpand =
+      desiredBounds[0] < existing.minLon - 0.5 ||
+      desiredBounds[1] < existing.minLat - 0.5 ||
+      desiredBounds[2] > existing.maxLon + 0.5 ||
+      desiredBounds[3] > existing.maxLat + 0.5;
+
+    if (!needsExpand) {
+      registerFactionOnGrid(existing, countryId);
+      return existing;
+    }
+
+    const mergedBounds: [number, number, number, number] = [
+      Math.min(existing.minLon, desiredBounds[0]),
+      Math.min(existing.minLat, desiredBounds[1]),
+      Math.max(existing.maxLon, desiredBounds[2]),
+      Math.max(existing.maxLat, desiredBounds[3]),
+    ];
+    const expanded = buildOccupationGridForBounds(countryId, geom, mergedBounds);
+    for (let fIdx = 0; fIdx < existing.factions.length; fIdx++) {
+      registerFactionOnGrid(expanded, existing.factions[fIdx]);
+    }
+    const oldDLon = (existing.maxLon - existing.minLon) / existing.width;
+    const oldDLat = (existing.maxLat - existing.minLat) / existing.height;
+    const newDLon = (expanded.maxLon - expanded.minLon) / expanded.width;
+    const newDLat = (expanded.maxLat - expanded.minLat) / expanded.height;
+
+    for (let y = 0; y < expanded.height; y++) {
+      const lat = expanded.minLat + (y + 0.5) * newDLat;
+      const oy = Math.floor((lat - existing.minLat) / oldDLat);
+      if (oy < 0 || oy >= existing.height) continue;
+      for (let x = 0; x < expanded.width; x++) {
+        const idx = y * expanded.width + x;
+        if (expanded.landMask[idx] !== 1) continue;
+        const lon = expanded.minLon + (x + 0.5) * newDLon;
+        const ox = Math.floor((lon - existing.minLon) / oldDLon);
+        if (ox < 0 || ox >= existing.width) continue;
+        const oIdx = oy * existing.width + ox;
+        if (existing.landMask[oIdx] !== 1) continue;
+        for (let fIdx = 0; fIdx < expanded.factions.length; fIdx++) {
+          const f = expanded.factions[fIdx];
+          expanded.weights[f][idx] = existing.weights[f]?.[oIdx] ?? 0;
+        }
+      }
+    }
+    expanded.dirty = true;
+    state.occupationGrids[countryId] = expanded;
+    return expanded;
+  }
+
+  const desiredBounds = computeClampedCountryBbox(state, countryId, geom);
+  const grid = buildOccupationGridForBounds(countryId, geom, desiredBounds);
+  const baseSov = getBaseTerritorySovereign(state, countryId);
+  if (baseSov !== countryId) {
+    const coreArr = grid.weights[countryId];
+    grid.factions = [baseSov];
+    grid.weights = { [baseSov]: coreArr };
+  }
+  state.occupationGrids[countryId] = grid;
+  return grid;
+}
+
+// ---------------------------------------------------------------------------
+// 3. Region Painting & Nov 6, 2024 Initial Ukraine Frontline Seed
+// ---------------------------------------------------------------------------
+
+/**
+ * Paints land cells matching `predicate(lon, lat)` toward `factionId` with simplex blend `weight` (default 1.0).
+ */
+export function paintRegionForFaction(
+  grid: SerializedOccupationGrid,
+  factionId: NationId,
+  predicate: (lon: number, lat: number) => boolean,
+  weight = 1.0,
+): void {
+  const w = clamp(weight, 0, 1);
+  if (w <= 0) return;
+
+  const targetWeights = registerFactionOnGrid(grid, factionId);
+  const { width, height, minLon, maxLon, minLat, maxLat, landMask, factions } = grid;
+  const dLon = (maxLon - minLon) / width;
+  const dLat = (maxLat - minLat) / height;
+
+  let changed = false;
+  for (let y = 0; y < height; y++) {
+    const lat = minLat + (y + 0.5) * dLat;
+    for (let x = 0; x < width; x++) {
+      const idx = y * width + x;
+      if (landMask[idx] !== 1) continue;
+      const lon = minLon + (x + 0.5) * dLon;
+      if (!predicate(lon, lat)) continue;
+
+      if (w >= 0.9999) {
+        for (let f = 0; f < factions.length; f++) {
+          const fid = factions[f];
+          grid.weights[fid][idx] = fid === factionId ? 1.0 : 0.0;
+        }
+      } else {
+        const keep = 1.0 - w;
+        let sum = 0;
+        for (let f = 0; f < factions.length; f++) {
+          const arr = grid.weights[factions[f]];
+          arr[idx] *= keep;
+          sum += arr[idx];
+        }
+        targetWeights[idx] += w;
+        sum += w;
+        if (sum > 1e-8) {
+          const inv = 1.0 / sum;
+          for (let f = 0; f < factions.length; f++) {
+            grid.weights[factions[f]][idx] *= inv;
+          }
+        }
+      }
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    grid.dirty = true;
+  }
+}
+
+function isNov2024RusOccupiedUkraine(lon: number, lat: number): boolean {
+  return (
+    (lat < 46.08 && lon > 32.4 && lon < 36.7) ||
+    (lon > 37.55 && lat < 49.6) ||
+    (lat < 47.15 && lon > 34.8 && lon <= 37.55)
+  );
+}
+
+/**
+ * Creates `UKR`'s Nov 6, 2024 occupation grid, paints Russian-occupied Crimea & eastern/southern Ukraine,
+ * flips `UKR` cities inside the zone to `RUS`, initializes `RUS`'s `OccupationRecord`, and extracts contours.
+ */
+export function seedInitialFrontline2024(state: GameState): void {
+  const ukrGrid = ensureOccupationGrid(state, "UKR");
+  if (!ukrGrid) return;
+
+  paintRegionForFaction(ukrGrid, "RUS", isNov2024RusOccupiedUkraine, 1.0);
+
+  const cities = Object.values(state.cities);
+  for (let i = 0; i < cities.length; i++) {
+    const city = cities[i];
+    if (city.countryId === "UKR" && isNov2024RusOccupiedUkraine(city.pos.lon, city.pos.lat)) {
+      city.controllerId = "RUS";
+    }
+  }
+
+  const rus = state.nations["RUS"];
+  if (rus) {
+    rus.occupations["UKR"] = {
+      originalOwnerId: "UKR",
+      occupierId: "RUS",
+      law: "MILITARY_GOVERNOR",
+      resistance: 38,
+      compliance: 18,
+      garrisonFulfillment: 1,
+      highResistanceDays: 0,
+      inExile: false,
+    };
+  }
+
+  ukrGrid.cachedContours = extractSmoothContours(state, ukrGrid);
+  ukrGrid.dirty = false;
+}
+
+// ---------------------------------------------------------------------------
+// 4. Linear-Interpolated Marching Squares + Chaikin Corner-Cutting + Pockets
+// ---------------------------------------------------------------------------
+
+interface DirectedEdgeSegment {
+  readonly startEdge: number;
+  readonly endEdge: number;
+  readonly p0: GeoPoint;
+  readonly p1: GeoPoint;
+  readonly startBothLand: boolean;
+  readonly endBothLand: boolean;
+}
+
+function chaikinClosed(ring: readonly GeoPoint[], passes = 2): GeoPoint[] {
+  let pts: GeoPoint[] = [];
+  for (let i = 0; i < ring.length; i++) {
+    const cur = ring[i];
+    const prev = pts.length > 0 ? pts[pts.length - 1] : null;
+    if (!prev || Math.abs(cur.lon - prev.lon) > 1e-7 || Math.abs(cur.lat - prev.lat) > 1e-7) {
+      pts.push(cur);
+    }
+  }
+  if (
+    pts.length > 1 &&
+    Math.abs(pts[0].lon - pts[pts.length - 1].lon) <= 1e-7 &&
+    Math.abs(pts[0].lat - pts[pts.length - 1].lat) <= 1e-7
+  ) {
+    pts.pop();
+  }
+  if (pts.length < 3) return [];
+
+  for (let pass = 0; pass < passes; pass++) {
+    const n = pts.length;
+    const next = new Array<GeoPoint>(n * 2);
+    for (let i = 0; i < n; i++) {
+      const a = pts[i];
+      const b = pts[(i + 1) % n];
+      next[i * 2] = {
+        lon: 0.75 * a.lon + 0.25 * b.lon,
+        lat: 0.75 * a.lat + 0.25 * b.lat,
+      };
+      next[i * 2 + 1] = {
+        lon: 0.25 * a.lon + 0.75 * b.lon,
+        lat: 0.25 * a.lat + 0.75 * b.lat,
+      };
+    }
+    pts = next;
+  }
+
+  if (pts.length >= 3) {
+    pts.push({ lon: pts[0].lon, lat: pts[0].lat });
+  }
+  return pts;
+}
+
+function chaikinOpen(line: readonly GeoPoint[], passes = 2): GeoPoint[] {
+  let pts: GeoPoint[] = [];
+  for (let i = 0; i < line.length; i++) {
+    const cur = line[i];
+    const prev = pts.length > 0 ? pts[pts.length - 1] : null;
+    if (!prev || Math.abs(cur.lon - prev.lon) > 1e-7 || Math.abs(cur.lat - prev.lat) > 1e-7) {
+      pts.push(cur);
+    }
+  }
+  if (pts.length < 2) return [];
+  if (pts.length === 2) return pts;
+
+  for (let pass = 0; pass < passes; pass++) {
+    const n = pts.length;
+    const next: GeoPoint[] = [pts[0]];
+    for (let i = 0; i < n - 1; i++) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      next.push(
+        {
+          lon: 0.75 * a.lon + 0.25 * b.lon,
+          lat: 0.75 * a.lat + 0.25 * b.lat,
+        },
+        {
+          lon: 0.25 * a.lon + 0.75 * b.lon,
+          lat: 0.25 * a.lat + 0.75 * b.lat,
+        },
+      );
+    }
+    next.push(pts[n - 1]);
+    pts = next;
+  }
+  return pts;
+}
+
+/**
+ * Runs exact-edge-indexed Linear-Interpolated Marching Squares on a virtual `(W+2) x (H+2)` scalar field
+ * whose outer rim is strictly negative (`-1`), producing closed polygon rings and optional interior frontline curves.
+ */
+function runMarchingSquares(
+  grid: SerializedOccupationGrid,
+  vPhi: Float64Array,
+  vLand: Uint8Array,
+  extractInteriorFrontlines: boolean,
+): { polygons: GeoPoint[][]; frontlines: GeoPoint[][] } {
+  const W = grid.width;
+  const H = grid.height;
+  const VW = W + 2;
+  const VH = H + 2;
+  const V_OFFSET = VW * VH;
+  const dLon = (grid.maxLon - grid.minLon) / W;
+  const dLat = (grid.maxLat - grid.minLat) / H;
+
+  const segments: DirectedEdgeSegment[] = [];
+  const segByStartEdge = new Map<number, DirectedEdgeSegment>();
+
+  const edgeIds = [0, 0, 0, 0];
+  const edgePts: [GeoPoint, GeoPoint, GeoPoint, GeoPoint] = [
+    { lon: 0, lat: 0 },
+    { lon: 0, lat: 0 },
+    { lon: 0, lat: 0 },
+    { lon: 0, lat: 0 },
+  ];
+  const edgeBothLand = [false, false, false, false];
+
+  const emit = (eStart: 0 | 1 | 2 | 3, eEnd: 0 | 1 | 2 | 3): void => {
+    const seg: DirectedEdgeSegment = {
+      startEdge: edgeIds[eStart],
+      endEdge: edgeIds[eEnd],
+      p0: edgePts[eStart],
+      p1: edgePts[eEnd],
+      startBothLand: edgeBothLand[eStart],
+      endBothLand: edgeBothLand[eEnd],
+    };
+    segments.push(seg);
+    segByStartEdge.set(seg.startEdge, seg);
+  };
+
+  for (let vy = 0; vy < VH - 1; vy++) {
+    const row0 = vy * VW;
+    const row1 = (vy + 1) * VW;
+    const lat0 = clampLat(grid.minLat + (vy - 0.5) * dLat);
+    const lat1 = clampLat(grid.minLat + (vy + 0.5) * dLat);
+
+    for (let vx = 0; vx < VW - 1; vx++) {
+      const v0 = vPhi[row0 + vx];
+      const v1 = vPhi[row0 + vx + 1];
+      const v2 = vPhi[row1 + vx + 1];
+      const v3 = vPhi[row1 + vx];
+
+      const mask = (v0 > 0 ? 1 : 0) | (v1 > 0 ? 2 : 0) | (v2 > 0 ? 4 : 0) | (v3 > 0 ? 8 : 0);
+      if (mask === 0 || mask === 15) continue;
+
+      const lon0 = clamp(grid.minLon + (vx - 0.5) * dLon, -180, 180);
+      const lon1 = clamp(grid.minLon + (vx + 0.5) * dLon, -180, 180);
+
+      const l0 = vLand[row0 + vx] === 1;
+      const l1 = vLand[row0 + vx + 1] === 1;
+      const l2 = vLand[row1 + vx + 1] === 1;
+      const l3 = vLand[row1 + vx] === 1;
+
+      edgeIds[0] = row0 + vx;
+      edgeIds[1] = V_OFFSET + row0 + (vx + 1);
+      edgeIds[2] = row1 + vx;
+      edgeIds[3] = V_OFFSET + row0 + vx;
+
+      edgeBothLand[0] = l0 && l1;
+      edgeBothLand[1] = l1 && l2;
+      edgeBothLand[2] = l3 && l2;
+      edgeBothLand[3] = l0 && l3;
+
+      if ((mask & 1) !== ((mask >> 1) & 1)) {
+        const denom = v0 - v1;
+        const t = Math.abs(denom) < 1e-12 ? 0.5 : clamp(v0 / denom, 0, 1);
+        edgePts[0] = { lon: clamp(lon0 + t * (lon1 - lon0), -180, 180), lat: lat0 };
+      }
+      if (((mask >> 1) & 1) !== ((mask >> 2) & 1)) {
+        const denom = v1 - v2;
+        const t = Math.abs(denom) < 1e-12 ? 0.5 : clamp(v1 / denom, 0, 1);
+        edgePts[1] = { lon: lon1, lat: clampLat(lat0 + t * (lat1 - lat0)) };
+      }
+      if (((mask >> 3) & 1) !== ((mask >> 2) & 1)) {
+        const denom = v3 - v2;
+        const t = Math.abs(denom) < 1e-12 ? 0.5 : clamp(v3 / denom, 0, 1);
+        edgePts[2] = { lon: clamp(lon0 + t * (lon1 - lon0), -180, 180), lat: lat1 };
+      }
+      if ((mask & 1) !== ((mask >> 3) & 1)) {
+        const denom = v0 - v3;
+        const t = Math.abs(denom) < 1e-12 ? 0.5 : clamp(v0 / denom, 0, 1);
+        edgePts[3] = { lon: lon0, lat: clampLat(lat0 + t * (lat1 - lat0)) };
+      }
+
+      switch (mask) {
+        case 1:
+          emit(0, 3);
+          break;
+        case 2:
+          emit(1, 0);
+          break;
+        case 3:
+          emit(1, 3);
+          break;
+        case 4:
+          emit(2, 1);
+          break;
+        case 5: {
+          const vc = 0.25 * (v0 + v1 + v2 + v3);
+          if (vc > 0) {
+            emit(0, 1);
+            emit(2, 3);
+          } else {
+            emit(0, 3);
+            emit(2, 1);
+          }
+          break;
+        }
+        case 6:
+          emit(2, 0);
+          break;
+        case 7:
+          emit(2, 3);
+          break;
+        case 8:
+          emit(3, 2);
+          break;
+        case 9:
+          emit(0, 2);
+          break;
+        case 10: {
+          const vc = 0.25 * (v0 + v1 + v2 + v3);
+          if (vc > 0) {
+            emit(3, 0);
+            emit(1, 2);
+          } else {
+            emit(1, 0);
+            emit(3, 2);
+          }
+          break;
+        }
+        case 11:
+          emit(1, 2);
+          break;
+        case 12:
+          emit(3, 1);
+          break;
+        case 13:
+          emit(0, 1);
+          break;
+        case 14:
+          emit(3, 0);
+          break;
+        default:
+          break;
+      }
+    }
+  }
+
+  // Stitch closed polygon rings via exact integer edge IDs.
+  const visitedEdges = new Set<number>();
+  const polygons: GeoPoint[][] = [];
+
+  for (let i = 0; i < segments.length; i++) {
+    const startSeg = segments[i];
+    if (visitedEdges.has(startSeg.startEdge)) continue;
+
+    const rawRing: GeoPoint[] = [];
+    let cur: DirectedEdgeSegment | undefined = startSeg;
+    while (cur && !visitedEdges.has(cur.startEdge)) {
+      visitedEdges.add(cur.startEdge);
+      rawRing.push(cur.p0);
+      cur = segByStartEdge.get(cur.endEdge);
+    }
+
+    if (rawRing.length >= 3) {
+      const smoothed = chaikinClosed(rawRing, 2);
+      if (smoothed.length >= 4) {
+        polygons.push(smoothed);
+      }
+    }
+  }
+
+  if (!extractInteriorFrontlines) {
+    return { polygons, frontlines: [] };
+  }
+
+  // Extract interior contested land frontline segments (where adjacent cells on the crossed edge are BOTH land).
+  const interiorSegs: DirectedEdgeSegment[] = [];
+  const interiorByStart = new Map<number, DirectedEdgeSegment>();
+  const interiorEndEdges = new Set<number>();
+
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (!seg.startBothLand && !seg.endBothLand) continue;
+
+    let p0 = seg.p0;
+    let p1 = seg.p1;
+    let sEdge = seg.startEdge;
+    let eEdge = seg.endEdge;
+
+    // Trim border-straddling half-cell cleanly at cell-boundary midpoint so ribbons meet borders without jutting into sea.
+    if (seg.startBothLand && !seg.endBothLand) {
+      p1 = { lon: 0.5 * (seg.p0.lon + seg.p1.lon), lat: 0.5 * (seg.p0.lat + seg.p1.lat) };
+      eEdge = -1 - i;
+    } else if (!seg.startBothLand && seg.endBothLand) {
+      p0 = { lon: 0.5 * (seg.p0.lon + seg.p1.lon), lat: 0.5 * (seg.p0.lat + seg.p1.lat) };
+      sEdge = -1_000_000 - i;
+    }
+
+    const trimmed: DirectedEdgeSegment = {
+      startEdge: sEdge,
+      endEdge: eEdge,
+      p0,
+      p1,
+      startBothLand: seg.startBothLand,
+      endBothLand: seg.endBothLand,
+    };
+    interiorSegs.push(trimmed);
+    interiorByStart.set(sEdge, trimmed);
+    if (eEdge >= 0) {
+      interiorEndEdges.add(eEdge);
+    }
+  }
+
+  const visitedInterior = new Set<number>();
+  const frontlines: GeoPoint[][] = [];
+
+  // Pass 1: Open interior frontline chains (starting where no previous interior segment feeds in).
+  for (let i = 0; i < interiorSegs.length; i++) {
+    const seg = interiorSegs[i];
+    if (visitedInterior.has(seg.startEdge)) continue;
+    if (seg.startEdge >= 0 && interiorEndEdges.has(seg.startEdge)) continue;
+
+    const chain: GeoPoint[] = [seg.p0];
+    let cur: DirectedEdgeSegment | undefined = seg;
+    while (cur && !visitedInterior.has(cur.startEdge)) {
+      visitedInterior.add(cur.startEdge);
+      chain.push(cur.p1);
+      cur = cur.endEdge >= 0 ? interiorByStart.get(cur.endEdge) : undefined;
+    }
+    const smoothed = chaikinOpen(chain, 2);
+    if (smoothed.length >= 2) {
+      frontlines.push(smoothed);
+    }
+  }
+
+  // Pass 2: Closed interior frontline loops (wholly interior encirclement cauldrons).
+  for (let i = 0; i < interiorSegs.length; i++) {
+    const seg = interiorSegs[i];
+    if (visitedInterior.has(seg.startEdge)) continue;
+
+    const loop: GeoPoint[] = [];
+    let cur: DirectedEdgeSegment | undefined = seg;
+    while (cur && !visitedInterior.has(cur.startEdge)) {
+      visitedInterior.add(cur.startEdge);
+      loop.push(cur.p0);
+      cur = cur.endEdge >= 0 ? interiorByStart.get(cur.endEdge) : undefined;
+    }
+    const smoothed = chaikinClosed(loop, 2);
+    if (smoothed.length >= 4) {
+      frontlines.push(smoothed);
+    }
+  }
+
+  return { polygons, frontlines };
+}
+
+function getDominantCellControllers(grid: SerializedOccupationGrid): NationId[] {
+  const total = grid.width * grid.height;
+  const out = new Array<NationId>(total).fill("");
+  const { factions, landMask, weights, countryId } = grid;
+
+  for (let idx = 0; idx < total; idx++) {
+    if (landMask[idx] !== 1) continue;
+    let bestFaction = countryId;
+    let bestW = weights[countryId]?.[idx] ?? -1;
+    for (let f = 0; f < factions.length; f++) {
+      const fid = factions[f];
+      if (fid === countryId) continue;
+      const w = weights[fid]?.[idx] ?? 0;
+      if (w > bestW) {
+        bestW = w;
+        bestFaction = fid;
+      }
+    }
+    out[idx] = bestFaction;
+  }
+  return out;
+}
+
+interface GridCellComponent {
+  readonly id: number;
+  readonly factionId: NationId;
+  readonly cells: number[];
+  readonly touchesBorderNations: Set<NationId>;
+  readonly borderEdges: BorderContactEdge[];
+  readonly touchesCoast: boolean;
+  readonly boundaryInteriorCounts: Map<NationId, number>;
+}
+
+interface GridComponentDecomposition {
+  readonly cellControllers: NationId[];
+  readonly cellCompId: Int32Array;
+  readonly components: GridCellComponent[];
+}
+
+function decomposeGridComponents(
+  grid: SerializedOccupationGrid,
+  meta: GridStaticMeta,
+): GridComponentDecomposition {
+  const { width, height, landMask } = grid;
+  const total = width * height;
+  const cellControllers = getDominantCellControllers(grid);
+  const cellCompId = new Int32Array(total).fill(-1);
+  const components: GridCellComponent[] = [];
+  const queue = new Int32Array(total);
+
+  for (let startIdx = 0; startIdx < total; startIdx++) {
+    if (landMask[startIdx] !== 1 || cellCompId[startIdx] !== -1) continue;
+
+    const factionId = cellControllers[startIdx];
+    const compId = components.length;
+    const cells: number[] = [];
+    const touchesBorderNations = new Set<NationId>();
+    const borderEdges: BorderContactEdge[] = [];
+    const boundaryInteriorCounts = new Map<NationId, number>();
+    let touchesCoast = false;
+
+    let head = 0;
+    let tail = 0;
+    queue[tail++] = startIdx;
+    cellCompId[startIdx] = compId;
+
+    while (head < tail) {
+      const idx = queue[head++];
+      cells.push(idx);
+      if (meta.isCoastalLandCell[idx] === 1) {
+        touchesCoast = true;
+      }
+      const cellContacts = meta.landBorderContacts[idx];
+      for (let c = 0; c < cellContacts.length; c++) {
+        const edge = cellContacts[c];
+        touchesBorderNations.add(edge.owner);
+        borderEdges.push(edge);
+      }
+      const x = idx % width;
+      const y = (idx - x) / width;
+
+      for (let d = 0; d < 8; d++) {
+        const nx = x + NEIGHBOR_DX[d];
+        const ny = y + NEIGHBOR_DY[d];
+        if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
+        const nIdx = ny * width + nx;
+
+        if (landMask[nIdx] === 1) {
+          const nCtrl = cellControllers[nIdx];
+          if (nCtrl === factionId) {
+            if (cellCompId[nIdx] === -1) {
+              cellCompId[nIdx] = compId;
+              queue[tail++] = nIdx;
+            }
+          } else {
+            boundaryInteriorCounts.set(nCtrl, (boundaryInteriorCounts.get(nCtrl) ?? 0) + 1);
+          }
+        }
+      }
+    }
+
+    components.push({
+      id: compId,
+      factionId,
+      cells,
+      touchesBorderNations,
+      borderEdges,
+      touchesCoast,
+      boundaryInteriorCounts,
+    });
+  }
+
+  return { cellControllers, cellCompId, components };
+}
+
+function isBorderHelpfulToFaction(
+  state: GameState,
+  grid: SerializedOccupationGrid,
+  meta: GridStaticMeta,
+  comp: GridCellComponent,
+  factionId: NationId,
+  atWarSet?: ReadonlySet<NationId>,
+): boolean {
+  if (comp.touchesBorderNations.size === 0) return false;
+  const { width, minLon, minLat } = grid;
+
+  let hasGriddedBorder = false;
+  for (const borderNation of comp.touchesBorderNations) {
+    const neighborGrid = state.occupationGrids[borderNation];
+    if (!neighborGrid || neighborGrid.factions.length <= 1) {
+      if (areFriendlyForSupply(state, factionId, borderNation, atWarSet)) {
+        return true;
+      }
+    } else {
+      hasGriddedBorder = true;
+    }
+  }
+  if (!hasGriddedBorder) return false;
+
+  for (let e = 0; e < comp.borderEdges.length; e++) {
+    const { bIdx, owner: borderNation } = comp.borderEdges[e];
+    const neighborGrid = state.occupationGrids[borderNation];
+    if (!neighborGrid || neighborGrid.factions.length <= 1) continue;
+
+    const nx = bIdx % width;
+    const ny = (bIdx - nx) / width;
+    const bLon = minLon + (nx + 0.5) * meta.dLon;
+    const bLat = minLat + (ny + 0.5) * meta.dLat;
+    const nDLon = (neighborGrid.maxLon - neighborGrid.minLon) / neighborGrid.width;
+    const nDLat = (neighborGrid.maxLat - neighborGrid.minLat) / neighborGrid.height;
+    const gx = Math.floor((bLon - neighborGrid.minLon) / nDLon);
+    const gy = Math.floor((bLat - neighborGrid.minLat) / nDLat);
+    if (gx >= 0 && gx < neighborGrid.width && gy >= 0 && gy < neighborGrid.height) {
+      const gIdx = gy * neighborGrid.width + gx;
+      if (neighborGrid.landMask[gIdx] === 1) {
+        let bestF = neighborGrid.countryId;
+        let bestW = -1;
+        for (let k = 0; k < neighborGrid.factions.length; k++) {
+          const fk = neighborGrid.factions[k];
+          const wk = neighborGrid.weights[fk]?.[gIdx] ?? 0;
+          if (wk > bestW) {
+            bestW = wk;
+            bestF = fk;
+          }
+        }
+        if (areFriendlyForSupply(state, factionId, bestF, atWarSet)) {
+          return true;
+        }
+      } else if (areFriendlyForSupply(state, factionId, borderNation, atWarSet)) {
+        return true;
+      }
+    } else if (areFriendlyForSupply(state, factionId, borderNation, atWarSet)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isGridComponentSuppliedOrAnchored(
+  state: GameState,
+  grid: SerializedOccupationGrid,
+  meta: GridStaticMeta,
+  decomp: GridComponentDecomposition,
+  comp: GridCellComponent,
+  carriers: readonly UnitState[],
+  citiesInCountry: readonly CityState[],
+  atWarSet?: ReadonlySet<NationId>,
+): boolean {
+  const factionId = comp.factionId;
+
+  // 1. Friendly or allied cross-border land connection.
+  if (isBorderHelpfulToFaction(state, grid, meta, comp, factionId, atWarSet)) {
+    return true;
+  }
+
+  // 2. Contains Homeland Capital or an un-encircled supplied friendly city.
+  for (let i = 0; i < citiesInCountry.length; i++) {
+    const city = citiesInCountry[i];
+    if (!areFriendlyForSupply(state, factionId, city.controllerId, atWarSet)) continue;
+    const cx = clamp(Math.floor((city.pos.lon - grid.minLon) / meta.dLon), 0, grid.width - 1);
+    const cy = clamp(Math.floor((city.pos.lat - grid.minLat) / meta.dLat), 0, grid.height - 1);
+    const cIdx = cy * grid.width + cx;
+    if (decomp.cellCompId[cIdx] === comp.id) {
+      if ((city.isCapital && city.countryId === city.controllerId) || !city.encircled) {
+        return true;
+      }
+    }
+  }
+
+  // 3. Coastal component supported by a friendly CARRIER_GROUP (< 450 km).
+  if (comp.touchesCoast && carriers.length > 0) {
+    for (let c = 0; c < carriers.length; c++) {
+      const carrier = carriers[c];
+      if (!areFriendlyForSupply(state, factionId, carrier.nationId, atWarSet)) continue;
+      for (let i = 0; i < comp.cells.length; i++) {
+        const idx = comp.cells[i];
+        if (meta.isCoastalLandCell[idx] !== 1) continue;
+        const x = idx % grid.width;
+        const y = (idx - x) / grid.width;
+        const lon = grid.minLon + (x + 0.5) * meta.dLon;
+        const lat = grid.minLat + (y + 0.5) * meta.dLat;
+        if (haversineKm(carrier.pos, { lon, lat }) < 450) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+function extractPocketComponentContours(
+  grid: SerializedOccupationGrid,
+  pocketCells: readonly number[],
+): GeoPoint[][] {
+  if (pocketCells.length === 0) return [];
+  const W = grid.width;
+  const H = grid.height;
+  const VW = W + 2;
+  const VH = H + 2;
+  const inPocket = new Uint8Array(W * H);
+  for (let i = 0; i < pocketCells.length; i++) {
+    inPocket[pocketCells[i]] = 1;
+  }
+
+  const vPhi = new Float64Array(VW * VH).fill(-1.0);
+  const vLand = new Uint8Array(VW * VH);
+
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const idx = y * W + x;
+      if (grid.landMask[idx] === 1) {
+        vLand[(y + 1) * VW + (x + 1)] = 1;
+        vPhi[(y + 1) * VW + (x + 1)] = inPocket[idx] === 1 ? 1.0 : -1.0;
+      }
+    }
+  }
+
+  // 1-cell ghost extension into non-land perimeter so coastal cauldrons close smoothly.
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const idx = y * W + x;
+      if (grid.landMask[idx] === 1) continue;
+      let sum = 0;
+      let count = 0;
+      for (let d = 0; d < 8; d++) {
+        const nx = x + NEIGHBOR_DX[d];
+        const ny = y + NEIGHBOR_DY[d];
+        if (nx >= 0 && nx < W && ny >= 0 && ny < H && grid.landMask[ny * W + nx] === 1) {
+          sum += inPocket[ny * W + nx] === 1 ? 1.0 : -1.0;
+          count++;
+        }
+      }
+      if (count > 0) {
+        const gPhi = sum / count;
+        vPhi[(y + 1) * VW + (x + 1)] = Math.abs(gPhi) < 1e-6 ? -1e-6 : gPhi;
+      }
+    }
+  }
+
+  return runMarchingSquares(grid, vPhi, vLand, false).polygons;
+}
+
+function computeOccupierIntensity(
+  state: GameState,
+  grid: SerializedOccupationGrid,
+  occupierId: NationId,
+): number {
+  const atWar = areNationsAtWar(state, occupierId, grid.countryId);
+  if (!atWar) {
+    return 0;
+  }
+  let heat = 0.34;
+
+  const padLon = 2.2;
+  const padLat = 2.0;
+  const units = Object.values(state.units);
+
+  for (let i = 0; i < units.length; i++) {
+    const u = units[i];
+    if (u.hp <= 0) continue;
+    const lon = normalizeLon(u.pos.lon);
+    const lat = u.pos.lat;
+    if (
+      lon < grid.minLon - padLon ||
+      lon > grid.maxLon + padLon ||
+      lat < grid.minLat - padLat ||
+      lat > grid.maxLat + padLat
+    ) {
+      continue;
+    }
+
+    const isOccupierSide = u.nationId === occupierId || areAlliedOrSame(state, u.nationId, occupierId);
+    const isDefenderSide = u.nationId === grid.countryId || areAlliedOrSame(state, u.nationId, grid.countryId);
+    if (!isOccupierSide && !isDefenderSide) continue;
+
+    if (u.engagedWithId) {
+      heat += 0.14;
+    } else if (u.posture === "ATTACK" || u.posture === "FRONTLINE") {
+      heat += 0.06;
+    } else if (UNIT_BLUEPRINTS[u.type].frontlineWeight > 0) {
+      heat += 0.03;
+    }
+    if (heat >= 1.0) return 1.0;
+  }
+
+  return clamp(heat, 0, 1);
+}
+
+/**
+ * Extracts smooth Chaikin-curved occupied territory polygons, interior land battle frontlines,
+ * and encircled disconnected pocket contours for every foreign occupier on `grid`.
+ */
+export function extractSmoothContours(
+  state: GameState,
+  grid: SerializedOccupationGrid,
+  includePockets = true,
+): OccupationContourSnapshot[] {
+  const W = grid.width;
+  const H = grid.height;
+  const total = W * H;
+  const VW = W + 2;
+  const VH = H + 2;
+  const { factions, landMask, weights, countryId } = grid;
+
+  if (factions.length <= 1) return [];
+
+  const meta = getGridStaticMeta(grid);
+  const decomp = includePockets ? decomposeGridComponents(grid, meta) : null;
+  const cellControllers = decomp ? decomp.cellControllers : getDominantCellControllers(grid);
+
+  let compSupplied: boolean[] | null = null;
+  if (decomp) {
+    const carriers: UnitState[] = [];
+    const allUnits = Object.values(state.units);
+    for (let i = 0; i < allUnits.length; i++) {
+      const u = allUnits[i];
+      if (u.hp > 0 && u.type === "CARRIER_GROUP") {
+        carriers.push(u);
+      }
+    }
+
+    const citiesInCountry: CityState[] = [];
+    const allCities = Object.values(state.cities);
+    for (let i = 0; i < allCities.length; i++) {
+      const c = allCities[i];
+      if (c.countryId === countryId) {
+        citiesInCountry.push(c);
+      }
+    }
+
+    compSupplied = new Array<boolean>(decomp.components.length);
+    for (let c = 0; c < decomp.components.length; c++) {
+      compSupplied[c] = isGridComponentSuppliedOrAnchored(
+        state,
+        grid,
+        meta,
+        decomp,
+        decomp.components[c],
+        carriers,
+        citiesInCountry,
+      );
+    }
+  }
+
+  const prevPocketsByOccupier = new Map<NationId, GeoPoint[][]>();
+  if (!includePockets && grid.cachedContours.length > 0) {
+    for (let i = 0; i < grid.cachedContours.length; i++) {
+      const prev = grid.cachedContours[i];
+      prevPocketsByOccupier.set(prev.occupierId, prev.pockets);
+    }
+  }
+
+  const vPhi = new Float64Array(VW * VH);
+  const vLand = new Uint8Array(VW * VH);
+  const snapshots: OccupationContourSnapshot[] = [];
+
+  for (let fIdx = 0; fIdx < factions.length; fIdx++) {
+    const occupierId = factions[fIdx];
+    if (occupierId === countryId) continue;
+
+    const fWeights = weights[occupierId];
+    if (!fWeights) continue;
+
+    // Check if occupierId controls at least 1 land cell.
+    let controlledCells = 0;
+    for (let idx = 0; idx < total; idx++) {
+      if (landMask[idx] === 1 && cellControllers[idx] === occupierId) {
+        controlledCells++;
+      }
+    }
+    if (controlledCells === 0) continue;
+
+    vPhi.fill(-1.0);
+    vLand.fill(0);
+
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const idx = y * W + x;
+        if (landMask[idx] !== 1) continue;
+
+        const wf = fWeights[idx];
+        let maxOther = 0;
+        for (let gIdx = 0; gIdx < factions.length; gIdx++) {
+          const gid = factions[gIdx];
+          if (gid === occupierId) continue;
+          const wg = weights[gid]?.[idx] ?? 0;
+          if (wg > maxOther) maxOther = wg;
+        }
+        let phi = wf - maxOther;
+        if (Math.abs(phi) < 1e-6) {
+          phi = phi >= 0 ? 1e-6 : -1e-6;
+        }
+        const vIdx = (y + 1) * VW + (x + 1);
+        vPhi[vIdx] = phi;
+        vLand[vIdx] = 1;
+      }
+    }
+
+    // 1-cell ghost extension into non-land halo so closed polygons extend slightly past
+    // GeoJSON borders for gap-free renderer clipping while outer virtual rim (-1) closes all rings.
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const idx = y * W + x;
+        if (landMask[idx] === 1) continue;
+
+        let sumPhi = 0;
+        let count = 0;
+        for (let d = 0; d < 8; d++) {
+          const nx = x + NEIGHBOR_DX[d];
+          const ny = y + NEIGHBOR_DY[d];
+          if (nx >= 0 && nx < W && ny >= 0 && ny < H && landMask[ny * W + nx] === 1) {
+            sumPhi += vPhi[(ny + 1) * VW + (nx + 1)];
+            count++;
+          }
+        }
+        if (count > 0) {
+          let gPhi = sumPhi / count;
+          if (Math.abs(gPhi) < 1e-6) {
+            gPhi = gPhi >= 0 ? 1e-6 : -1e-6;
+          }
+          vPhi[(y + 1) * VW + (x + 1)] = gPhi;
+        }
+      }
+    }
+
+    const { polygons, frontlines } = runMarchingSquares(grid, vPhi, vLand, true);
+
+    let pockets: GeoPoint[][];
+    if (decomp && compSupplied) {
+      // Identify encircled pocket contours:
+      // (a) occupier's own disconnected pockets cut off from friendly borders / ports / carriers, and
+      // (b) defender cauldrons completely encircled inside this occupier's territory.
+      const pocketCellIndices: number[] = [];
+      for (let c = 0; c < decomp.components.length; c++) {
+        const comp = decomp.components[c];
+        if (compSupplied[c]) continue;
+
+        if (comp.factionId === occupierId) {
+          for (let k = 0; k < comp.cells.length; k++) {
+            pocketCellIndices.push(comp.cells[k]);
+          }
+        } else if (comp.factionId === countryId) {
+          let dominantSurrounder: NationId | null = null;
+          let bestBoundary = 0;
+          for (const [surrId, cnt] of comp.boundaryInteriorCounts.entries()) {
+            if (cnt > bestBoundary) {
+              bestBoundary = cnt;
+              dominantSurrounder = surrId;
+            }
+          }
+          if (dominantSurrounder === occupierId) {
+            for (let k = 0; k < comp.cells.length; k++) {
+              pocketCellIndices.push(comp.cells[k]);
+            }
+          }
+        }
+      }
+      pockets = extractPocketComponentContours(grid, pocketCellIndices);
+    } else {
+      pockets = prevPocketsByOccupier.get(occupierId) ?? [];
+    }
+    const color = state.nations[occupierId]?.color ?? "#ff5236";
+    const intensity = computeOccupierIntensity(state, grid, occupierId);
+
+    snapshots.push({
+      occupierId,
+      color,
+      polygons,
+      frontlines,
+      pockets,
+      intensity,
+    });
+  }
+
+  return snapshots;
+}
+
+// ---------------------------------------------------------------------------
+// 5. Frontline Field Evolution & Multi-Modal Supply / Encirclement Solver
+// ---------------------------------------------------------------------------
+
+interface GroundUnitPlacement {
+  readonly unit: UnitState;
+  readonly countryId: NationId;
+  readonly creditFactionId: NationId;
+  readonly power: number;
+  readonly radiusKm: number;
+}
+
+interface SupplyTheaterGraph {
+  /** Component node ID for each un-gridded (or 100%-homeland) country `C` -> node index. */
+  readonly countryNodeId: Map<NationId, number>;
+  /** Component node ID for `occupationGrids[C]` cell component `compId` -> node index. */
+  readonly gridCompNodeId: Map<string, number>;
+  /** Connected theater root ID per graph node (via same/friendly controller Union-Find). */
+  readonly nodeTheaterRoot: Int32Array;
+  /** Homeland capital owner NationIds reachable within each theater root. */
+  readonly rootCapitalOwners: Map<number, NationId[]>;
+}
+
+class UnionFind {
+  private readonly parent: Int32Array;
+
+  constructor(size: number) {
+    this.parent = new Int32Array(size);
+    for (let i = 0; i < size; i++) this.parent[i] = i;
+  }
+
+  find(x: number): number {
+    let r = x;
+    while (this.parent[r] !== r) r = this.parent[r];
+    let c = x;
+    while (c !== r) {
+      const nxt = this.parent[c];
+      this.parent[c] = r;
+      c = nxt;
+    }
+    return r;
+  }
+
+  union(a: number, b: number): void {
+    const ra = this.find(a);
+    const rb = this.find(b);
+    if (ra !== rb) this.parent[rb] = ra;
+  }
+}
+
+function buildSupplyTheaterGraph(
+  state: GameState,
+  gridDecomps: ReadonlyMap<NationId, GridComponentDecomposition>,
+  gridMetas: ReadonlyMap<NationId, GridStaticMeta>,
+  carriers: readonly UnitState[],
+  submarines: readonly UnitState[],
+  atWarSet: ReadonlySet<NationId>,
+): SupplyTheaterGraph {
+  const countryNodeId = new Map<NationId, number>();
+  const gridCompNodeId = new Map<string, number>();
+  const nodeFaction: NationId[] = [];
+
+  for (let i = 0; i < WORLD_COUNTRIES.length; i++) {
+    const cid = WORLD_COUNTRIES[i].id;
+    if (!gridDecomps.has(cid)) {
+      const nid = nodeFaction.length;
+      countryNodeId.set(cid, nid);
+      nodeFaction.push(getEffectiveCountrySovereign(state, cid));
+    }
+  }
+
+  for (const [cid, decomp] of gridDecomps.entries()) {
+    for (let c = 0; c < decomp.components.length; c++) {
+      const nid = nodeFaction.length;
+      gridCompNodeId.set(`${cid}:${c}`, nid);
+      nodeFaction.push(decomp.components[c].factionId);
+    }
+  }
+
+  const uf = new UnionFind(nodeFaction.length);
+
+  // 1. Connect un-gridded adjacent friendly countries.
+  for (let i = 0; i < WORLD_COUNTRIES.length; i++) {
+    const geom = WORLD_COUNTRIES[i];
+    const nidA = countryNodeId.get(geom.id);
+    if (nidA === undefined) continue;
+    const neighbors = geom.neighbors;
+    for (let j = 0; j < neighbors.length; j++) {
+      const nidB = countryNodeId.get(neighbors[j]);
+      if (nidB !== undefined && nidB > nidA && areFriendlyForSupply(state, geom.id, neighbors[j], atWarSet)) {
+        uf.union(nidA, nidB);
+      }
+    }
+  }
+
+  // 2. Connect gridded cell components to bordering un-gridded or gridded neighbor countries,
+  //    plus un-blockaded domestic archipelago straits (e.g., Honshu-Hokkaido, Great Britain-Belfast, Java-Sumatra).
+  for (const [cid, decomp] of gridDecomps.entries()) {
+    const grid = state.occupationGrids[cid];
+    const meta = gridMetas.get(cid);
+    if (!grid || !meta) continue;
+
+    const coreCoastalComps: number[] = [];
+    for (let c = 0; c < decomp.components.length; c++) {
+      const comp = decomp.components[c];
+      if (comp.factionId === cid && comp.touchesCoast) {
+        coreCoastalComps.push(c);
+      }
+    }
+    if (coreCoastalComps.length > 1) {
+      for (let i = 0; i < coreCoastalComps.length; i++) {
+        const compA = decomp.components[coreCoastalComps[i]];
+        const idxA = compA.cells[0];
+        const posA: GeoPoint = {
+          lon: grid.minLon + ((idxA % grid.width) + 0.5) * meta.dLon,
+          lat: grid.minLat + (Math.floor(idxA / grid.width) + 0.5) * meta.dLat,
+        };
+        let blockadedA = false;
+        for (let s = 0; s < carriers.length; s++) {
+          if (areNationsAtWar(state, cid, carriers[s].nationId) && haversineKm(posA, carriers[s].pos) < 350) {
+            blockadedA = true;
+            break;
+          }
+        }
+        if (!blockadedA) {
+          for (let s = 0; s < submarines.length; s++) {
+            if (areNationsAtWar(state, cid, submarines[s].nationId) && haversineKm(posA, submarines[s].pos) < 280) {
+              blockadedA = true;
+              break;
+            }
+          }
+        }
+        if (blockadedA) continue;
+
+        for (let j = i + 1; j < coreCoastalComps.length; j++) {
+          const compB = decomp.components[coreCoastalComps[j]];
+          const idxB = compB.cells[0];
+          const posB: GeoPoint = {
+            lon: grid.minLon + ((idxB % grid.width) + 0.5) * meta.dLon,
+            lat: grid.minLat + (Math.floor(idxB / grid.width) + 0.5) * meta.dLat,
+          };
+          if (haversineKm(posA, posB) < 950) {
+            const nodeA = gridCompNodeId.get(`${cid}:${compA.id}`);
+            const nodeB = gridCompNodeId.get(`${cid}:${compB.id}`);
+            if (nodeA !== undefined && nodeB !== undefined) {
+              uf.union(nodeA, nodeB);
+            }
+          }
+        }
+      }
+    }
+
+    for (let c = 0; c < decomp.components.length; c++) {
+      const comp = decomp.components[c];
+      const nodeA = gridCompNodeId.get(`${cid}:${comp.id}`);
+      if (nodeA === undefined) continue;
+
+      let hasGriddedBorder = false;
+      for (const borderNation of comp.touchesBorderNations) {
+        const ungriddedNode = countryNodeId.get(borderNation);
+        if (ungriddedNode !== undefined) {
+          if (areFriendlyForSupply(state, comp.factionId, borderNation, atWarSet)) {
+            uf.union(nodeA, ungriddedNode);
+          }
+        } else {
+          hasGriddedBorder = true;
+        }
+      }
+
+      if (hasGriddedBorder) {
+        for (let e = 0; e < comp.borderEdges.length; e++) {
+          const { bIdx, owner: borderNation } = comp.borderEdges[e];
+          const nGrid = state.occupationGrids[borderNation];
+          const nDecomp = gridDecomps.get(borderNation);
+          const nMeta = gridMetas.get(borderNation);
+          if (!nGrid || !nDecomp || !nMeta) continue;
+
+          const nx = bIdx % grid.width;
+          const ny = (bIdx - nx) / grid.width;
+          const bLon = grid.minLon + (nx + 0.5) * meta.dLon;
+          const bLat = grid.minLat + (ny + 0.5) * meta.dLat;
+          const gx = clamp(Math.floor((bLon - nGrid.minLon) / nMeta.dLon), 0, nGrid.width - 1);
+          const gy = clamp(Math.floor((bLat - nGrid.minLat) / nMeta.dLat), 0, nGrid.height - 1);
+          const gComp = nDecomp.cellCompId[gy * nGrid.width + gx];
+          if (gComp >= 0) {
+            const nFaction = nDecomp.components[gComp].factionId;
+            if (areFriendlyForSupply(state, comp.factionId, nFaction, atWarSet)) {
+              const nodeB = gridCompNodeId.get(`${borderNation}:${gComp}`);
+              if (nodeB !== undefined) {
+                uf.union(nodeA, nodeB);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const nodeTheaterRoot = new Int32Array(nodeFaction.length);
+  for (let i = 0; i < nodeFaction.length; i++) {
+    nodeTheaterRoot[i] = uf.find(i);
+  }
+
+  const rootCapitalOwners = new Map<number, NationId[]>();
+  const cities = Object.values(state.cities);
+
+  for (let i = 0; i < cities.length; i++) {
+    const city = cities[i];
+    if (!city.isCapital || city.countryId !== city.controllerId) continue;
+
+    const node = getCityTheaterNode(state, city, countryNodeId, gridCompNodeId, gridDecomps, gridMetas, atWarSet);
+    if (node === -1) continue;
+    const root = nodeTheaterRoot[node];
+    let owners = rootCapitalOwners.get(root);
+    if (!owners) {
+      owners = [city.controllerId];
+      rootCapitalOwners.set(root, owners);
+    } else if (!owners.includes(city.controllerId)) {
+      owners.push(city.controllerId);
+    }
+  }
+
+  return {
+    countryNodeId,
+    gridCompNodeId,
+    nodeTheaterRoot,
+    rootCapitalOwners,
+  };
+}
+
+function getCityTheaterNode(
+  state: GameState,
+  city: CityState,
+  countryNodeId: ReadonlyMap<NationId, number>,
+  gridCompNodeId: ReadonlyMap<string, number>,
+  gridDecomps: ReadonlyMap<NationId, GridComponentDecomposition>,
+  gridMetas: ReadonlyMap<NationId, GridStaticMeta>,
+  atWarSet?: ReadonlySet<NationId>,
+): number {
+  const ungridded = countryNodeId.get(city.countryId);
+  if (ungridded !== undefined) return ungridded;
+
+  const grid = state.occupationGrids[city.countryId];
+  const decomp = gridDecomps.get(city.countryId);
+  const meta = gridMetas.get(city.countryId);
+  if (!grid || !decomp || !meta) return -1;
+
+  const cx = clamp(Math.floor((city.pos.lon - grid.minLon) / meta.dLon), 0, grid.width - 1);
+  const cy = clamp(Math.floor((city.pos.lat - grid.minLat) / meta.dLat), 0, grid.height - 1);
+  const cIdx = cy * grid.width + cx;
+
+  if (
+    decomp.cellCompId[cIdx] >= 0 &&
+    areFriendlyForSupply(state, city.controllerId, decomp.cellControllers[cIdx], atWarSet)
+  ) {
+    return gridCompNodeId.get(`${city.countryId}:${decomp.cellCompId[cIdx]}`) ?? -1;
+  }
+
+  for (let d = 0; d < 8; d++) {
+    const nx = cx + NEIGHBOR_DX[d];
+    const ny = cy + NEIGHBOR_DY[d];
+    if (nx < 0 || nx >= grid.width || ny < 0 || ny >= grid.height) continue;
+    const nIdx = ny * grid.width + nx;
+    if (
+      decomp.cellCompId[nIdx] >= 0 &&
+      areFriendlyForSupply(state, city.controllerId, decomp.cellControllers[nIdx], atWarSet)
+    ) {
+      return gridCompNodeId.get(`${city.countryId}:${decomp.cellCompId[nIdx]}`) ?? -1;
+    }
+  }
+  return -1;
+}
+
+function doesRootReachFriendlyHomelandCapital(
+  state: GameState,
+  theater: SupplyTheaterGraph,
+  root: number,
+  factionId: NationId,
+  atWarSet?: ReadonlySet<NationId>,
+): boolean {
+  const owners = theater.rootCapitalOwners.get(root);
+  if (!owners) return false;
+  for (let i = 0; i < owners.length; i++) {
+    if (owners[i] === factionId || areFriendlyForSupply(state, factionId, owners[i], atWarSet)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Steps smooth free-map frontline radial kernels, city anchors, gap-sealing simplex fields,
+ * contour extraction, and (when `solveSupply === true`) multi-modal city/unit operational supply & encirclement.
+ */
+export function stepFrontlinesAndSupply(
+  state: GameState,
+  dtHours: number,
+  solveSupply = true,
+): void {
+  const dt = Math.max(0, dtHours);
+  const allUnits = Object.values(state.units);
+  const allCities = Object.values(state.cities);
+
+  const carriers: UnitState[] = [];
+  const submarines: UnitState[] = [];
+  const strikeWings: UnitState[] = [];
+  const unitCountries = new Map<string, NationId | null>();
+  const placementsByCountry = new Map<NationId, GroundUnitPlacement[]>();
+
+  // -------------------------------------------------------------------------
+  // Step 5A: Classify active conflict countries & map ground units to nations
+  // -------------------------------------------------------------------------
+  const atWarSet = buildCountriesAtWarSet(state);
+  const activeConflictCountries = new Set<NationId>(Object.keys(state.occupationGrids));
+  const nationIds = Object.keys(state.nations);
+
+  for (let i = 0; i < allUnits.length; i++) {
+    const u = allUnits[i];
+    if (u.hp <= 0) continue;
+
+    const bp = UNIT_BLUEPRINTS[u.type];
+    if (u.type === "CARRIER_GROUP") carriers.push(u);
+    else if (u.type === "MISSILE_SUB") submarines.push(u);
+    else if (u.type === "STRIKE_WING") strikeWings.push(u);
+
+    if (bp.domain === "NAVAL" || u.atSea) {
+      unitCountries.set(u.id, null);
+      continue;
+    }
+
+    const isGroundFrontline = bp.frontlineWeight > 0;
+    if (!solveSupply) {
+      if (!isGroundFrontline) continue;
+      if (!atWarSet.has(u.nationId) && !u.isInsurgent && !state.occupationGrids[u.nationId]) {
+        continue;
+      }
+    }
+
+    const standingCountry = findUnitCountryFast(u.id, u.pos, u.nationId, isGroundFrontline);
+    unitCountries.set(u.id, standingCountry);
+
+    if (!isGroundFrontline || standingCountry === null) continue;
+
+    const standingSov = getBaseTerritorySovereign(state, standingCountry);
+    const atWarWithCountry =
+      areNationsAtWar(state, u.nationId, standingSov) &&
+      (areAtFullWar(state, u.nationId, standingSov) ||
+        Boolean(state.occupationGrids[standingCountry]) ||
+        canEnterHostileLandAtPoint(state, u.nationId, standingSov, u.pos));
+    const alliedLiberator =
+      u.nationId !== standingSov &&
+      !u.isInsurgent &&
+      !atWarWithCountry &&
+      areAlliedOrSame(state, u.nationId, standingSov);
+    const hostileInsurgent = Boolean(u.isInsurgent) && u.nationId !== standingSov;
+
+    if (
+      atWarWithCountry ||
+      hostileInsurgent ||
+      (alliedLiberator &&
+        (activeConflictCountries.has(standingCountry) ||
+          Boolean(state.occupationGrids[standingCountry])))
+    ) {
+      activeConflictCountries.add(standingCountry);
+      const grid = ensureOccupationGrid(state, standingCountry);
+      if (grid) {
+        registerFactionOnGrid(grid, u.nationId);
+      }
+    }
+
+    const hpRatio = clamp(u.hp / Math.max(1, u.maxHp), 0, 1);
+    const orgRatio = clamp(u.org / Math.max(1, u.maxOrg), 0, 1);
+    const supRatio = clamp(u.supplyStock, 0, 1);
+    const dronesMult = nationHasTech(state, u.nationId, "DRONES_T4") ? 1.25 : 1.0;
+    const power =
+      bp.frontlineWeight *
+      hpRatio *
+      (0.25 + 0.75 * orgRatio) *
+      (0.3 + 0.7 * supRatio) *
+      dronesMult;
+
+    const creditFactionId =
+      u.nationId === standingSov || alliedLiberator ? standingSov : u.nationId;
+
+    let list = placementsByCountry.get(standingCountry);
+    if (!list) {
+      list = [];
+      placementsByCountry.set(standingCountry, list);
+    }
+    list.push({
+      unit: u,
+      countryId: standingCountry,
+      creditFactionId,
+      power,
+      radiusKm: Math.max(40, bp.footprintKm),
+    });
+  }
+
+  for (const cid of activeConflictCountries) {
+    ensureOccupationGrid(state, cid);
+  }
+
+  // Group cities by sovereign countryId for quick urban anchor lookup.
+  const citiesByCountry = new Map<NationId, CityState[]>();
+  for (let i = 0; i < allCities.length; i++) {
+    const city = allCities[i];
+    let arr = citiesByCountry.get(city.countryId);
+    if (!arr) {
+      arr = [];
+      citiesByCountry.set(city.countryId, arr);
+    }
+    arr.push(city);
+    if (city.controllerId !== city.countryId) {
+      const grid = ensureOccupationGrid(state, city.countryId);
+      if (grid) {
+        registerFactionOnGrid(grid, city.controllerId);
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Step 5B: Compact Quartic Radial Kernel Injection, Urban Anchors & Smoothing
+  // (Only executes when dt > 0 so pure supply-solve calls with dt === 0 skip 100% of kernel math!)
+  // -------------------------------------------------------------------------
+  const gridIds = Object.keys(state.occupationGrids);
+
+  for (let g = 0; dt > 0 && g < gridIds.length; g++) {
+    const cid = gridIds[g];
+    const grid = state.occupationGrids[cid];
+    if (!grid) continue;
+
+    const placements = placementsByCountry.get(cid) ?? [];
+    for (let p = 0; p < placements.length; p++) {
+      registerFactionOnGrid(grid, placements[p].creditFactionId);
+    }
+    const countryCities = citiesByCountry.get(cid) ?? [];
+    for (let c = 0; c < countryCities.length; c++) {
+      registerFactionOnGrid(grid, countryCities[c].controllerId);
+    }
+
+    const factions = grid.factions;
+    const numFactions = factions.length;
+    // Fast-path: uncontested 100%-homeland grid (factions === [cid]) already has weight 1.0 on all land cells.
+    if (numFactions <= 1) {
+      continue;
+    }
+
+    const meta = getGridStaticMeta(grid);
+    const { width, height, minLon, minLat, landMask } = grid;
+    const total = width * height;
+    const factionIndex = new Map<NationId, number>();
+    for (let f = 0; f < numFactions; f++) {
+      factionIndex.set(factions[f], f);
+    }
+
+    const injections = new Float64Array(numFactions * total);
+    const cityAnchorStrength = new Float64Array(numFactions * total);
+    const nearUnitCount = new Uint16Array(numFactions * total);
+
+    // Precompute each land cell's current dominant controller so peacetime annexed borders
+    // remain 100% frozen against non-warring neighbors' unit/city radial kernels!
+    const priorCellCtrl = new Int16Array(total).fill(-1);
+    const factionAtWarMatrix = new Uint8Array(numFactions * numFactions);
+    for (let fa = 0; fa < numFactions; fa++) {
+      for (let fb = 0; fb < numFactions; fb++) {
+        if (fa === fb) {
+          factionAtWarMatrix[fa * numFactions + fb] = 1;
+        } else {
+          const ownerAlive = state.nations[factions[fb]]?.alive !== false;
+          if (!ownerAlive || areNationsAtWar(state, factions[fa], factions[fb])) {
+            factionAtWarMatrix[fa * numFactions + fb] = 1;
+          }
+        }
+      }
+    }
+    for (let idx = 0; idx < total; idx++) {
+      if (landMask[idx] !== 1) continue;
+      let bestF = 0;
+      let bestW = -1;
+      for (let f = 0; f < numFactions; f++) {
+        const w = grid.weights[factions[f]][idx] ?? 0;
+        if (w > bestW) {
+          bestW = w;
+          bestF = f;
+        }
+      }
+      priorCellCtrl[idx] = bestF;
+    }
+
+    // 1. Ground unit compact quartic radial kernel injection: P_u * (1 - (d / R_u)^2)^2
+    for (let p = 0; p < placements.length; p++) {
+      const pl = placements[p];
+      const fIdx = factionIndex.get(pl.creditFactionId);
+      if (fIdx === undefined || pl.power <= 0) continue;
+
+      const uLon = normalizeLon(pl.unit.pos.lon);
+      const uLat = pl.unit.pos.lat;
+      const R = pl.radiusKm;
+      const sealR = 1.6 * R;
+
+      const cosLat = Math.max(0.2, Math.cos(uLat * DEG2RAD));
+      const kmPerDegLon = KM_PER_DEG_LAT * cosLat;
+      const dLatDeg = sealR / KM_PER_DEG_LAT;
+      const dLonDeg = sealR / kmPerDegLon;
+
+      const x0 = clamp(Math.floor((uLon - dLonDeg - minLon) / meta.dLon), 0, width - 1);
+      const x1 = clamp(Math.ceil((uLon + dLonDeg - minLon) / meta.dLon), 0, width - 1);
+      const y0 = clamp(Math.floor((uLat - dLatDeg - minLat) / meta.dLat), 0, height - 1);
+      const y1 = clamp(Math.ceil((uLat + dLatDeg - minLat) / meta.dLat), 0, height - 1);
+
+      const rSq = R * R;
+      const sealRSq = sealR * sealR;
+      const invR2 = 1.0 / rSq;
+      const fOffset = fIdx * total;
+
+      for (let y = y0; y <= y1; y++) {
+        const cellLat = minLat + (y + 0.5) * meta.dLat;
+        const dyKm = (cellLat - uLat) * KM_PER_DEG_LAT;
+        const dySq = dyKm * dyKm;
+        const rowOff = y * width;
+        for (let x = x0; x <= x1; x++) {
+          const idx = rowOff + x;
+          if (landMask[idx] !== 1) continue;
+          const cellOwnerF = priorCellCtrl[idx];
+          if (cellOwnerF >= 0 && factionAtWarMatrix[fIdx * numFactions + cellOwnerF] === 0) {
+            continue;
+          }
+          const cellLon = minLon + (x + 0.5) * meta.dLon;
+          const dxKm = (cellLon - uLon) * kmPerDegLon;
+          const distSq = dxKm * dxKm + dySq;
+          if (distSq < sealRSq) {
+            if (!pl.unit.isInsurgent) {
+              if (
+                cid !== pl.creditFactionId &&
+                state.nations[cid]?.alive !== false &&
+                state.nations[cid]?.puppetOf !== pl.creditFactionId &&
+                areInHostilities(state, pl.creditFactionId, cid) &&
+                !canEnterHostileLandAtPoint(state, pl.creditFactionId, cid, {
+                  lon: cellLon,
+                  lat: cellLat,
+                })
+              ) {
+                continue;
+              }
+              if (cellOwnerF >= 0 && cellOwnerF !== fIdx) {
+                const ownerFactionId = factions[cellOwnerF];
+                if (
+                  state.nations[ownerFactionId]?.alive !== false &&
+                  !areAtFullWar(state, pl.creditFactionId, ownerFactionId) &&
+                  !canEnterHostileLandAtPoint(state, pl.creditFactionId, ownerFactionId, {
+                    lon: cellLon,
+                    lat: cellLat,
+                  })
+                ) {
+                  continue;
+                }
+              }
+            }
+            nearUnitCount[fOffset + idx]++;
+            if (distSq < rSq) {
+              const q = 1.0 - distSq * invR2;
+              injections[fOffset + idx] += pl.power * q * q;
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Controlled cities inject a local 45 km urban hold anchor for city.controllerId.
+    const urbanRadiusKm = 45;
+    const effectiveUrbanKm = Math.max(urbanRadiusKm, 0.72 * meta.cellSizeKm);
+    const urbanRSq = effectiveUrbanKm * effectiveUrbanKm;
+    const invUrbanR2 = 1.0 / urbanRSq;
+
+    for (let c = 0; c < countryCities.length; c++) {
+      const city = countryCities[c];
+      const fIdx = factionIndex.get(city.controllerId);
+      if (fIdx === undefined) continue;
+
+      const cLon = normalizeLon(city.pos.lon);
+      const cLat = city.pos.lat;
+      const anchorPower =
+        (city.isCapital ? 2.2 : 1.45) *
+        clamp(city.nodeHealth, 0.1, 1.0) *
+        (1.0 - 0.75 * clamp(city.siegeProgress, 0, 1.0));
+
+      const cosLat = Math.max(0.2, Math.cos(cLat * DEG2RAD));
+      const kmPerDegLon = KM_PER_DEG_LAT * cosLat;
+      const dLatDeg = effectiveUrbanKm / KM_PER_DEG_LAT;
+      const dLonDeg = effectiveUrbanKm / kmPerDegLon;
+
+      const x0 = clamp(Math.floor((cLon - dLonDeg - minLon) / meta.dLon), 0, width - 1);
+      const x1 = clamp(Math.ceil((cLon + dLonDeg - minLon) / meta.dLon), 0, width - 1);
+      const y0 = clamp(Math.floor((cLat - dLatDeg - minLat) / meta.dLat), 0, height - 1);
+      const y1 = clamp(Math.ceil((cLat + dLatDeg - minLat) / meta.dLat), 0, height - 1);
+
+      const fOffset = fIdx * total;
+      for (let y = y0; y <= y1; y++) {
+        const dyKm = (minLat + (y + 0.5) * meta.dLat - cLat) * KM_PER_DEG_LAT;
+        const dySq = dyKm * dyKm;
+        const rowOff = y * width;
+        for (let x = x0; x <= x1; x++) {
+          const idx = rowOff + x;
+          if (landMask[idx] !== 1) continue;
+          const cellOwnerF = priorCellCtrl[idx];
+          if (cellOwnerF >= 0 && factionAtWarMatrix[fIdx * numFactions + cellOwnerF] === 0) {
+            continue;
+          }
+          const dxKm = (minLon + (x + 0.5) * meta.dLon - cLon) * kmPerDegLon;
+          const distSq = dxKm * dxKm + dySq;
+          if (distSq < urbanRSq) {
+            const q = 1.0 - distSq * invUrbanR2;
+            const k = anchorPower * q * q;
+            injections[fOffset + idx] += k;
+            cityAnchorStrength[fOffset + idx] += k;
+          }
+        }
+      }
+    }
+
+    // 3. Persistent simplex update on land cells.
+    let maxShift = 0;
+    if (dt > 0) {
+      for (let idx = 0; idx < total; idx++) {
+        if (landMask[idx] !== 1) continue;
+
+        let totalInj = 0;
+        for (let f = 0; f < numFactions; f++) {
+          totalInj += injections[f * total + idx];
+        }
+        if (totalInj <= 1e-6) continue;
+
+        const alpha = 1.0 - Math.exp(-0.28 * totalInj * dt);
+        const keep = 1.0 - alpha;
+        const invTotalInj = 1.0 / totalInj;
+
+        let sumW = 0;
+        for (let f = 0; f < numFactions; f++) {
+          const arr = grid.weights[factions[f]];
+          const prev = arr[idx];
+          const target = injections[f * total + idx] * invTotalInj;
+          const next = prev * keep + target * alpha;
+          const diff = Math.abs(next - prev);
+          if (diff > maxShift) maxShift = diff;
+          arr[idx] = next;
+          sumW += next;
+        }
+        if (sumW > 1e-8) {
+          const inv = 1.0 / sumW;
+          for (let f = 0; f < numFactions; f++) {
+            grid.weights[factions[f]][idx] *= inv;
+          }
+        }
+      }
+
+      // 4. Bounded 8-neighbor gap-sealing smoothing:
+      //    Active when within 1.6 * R_u of friendly units (bridging adjacent brigades)
+      //    or >= 5 of 8 land neighbors controlled by f near active fronts (>= 6 unconditionally for pinholes).
+      if (numFactions > 1) {
+        const snapshotWeights = new Float64Array(numFactions * total);
+        const cellCtrl = new Int16Array(total).fill(-1);
+
+        for (let idx = 0; idx < total; idx++) {
+          if (landMask[idx] !== 1) continue;
+          let bestF = 0;
+          let bestW = -1;
+          for (let f = 0; f < numFactions; f++) {
+            const w = grid.weights[factions[f]][idx];
+            snapshotWeights[f * total + idx] = w;
+            if (w > bestW) {
+              bestW = w;
+              bestF = f;
+            }
+          }
+          cellCtrl[idx] = bestF;
+        }
+
+        const sealRate = Math.min(0.32, 0.075 * dt);
+        for (let y = 0; y < height; y++) {
+          for (let x = 0; x < width; x++) {
+            const idx = y * width + x;
+            if (landMask[idx] !== 1) continue;
+
+            let landNeighbors = 0;
+            for (let d = 0; d < 8; d++) {
+              const nx = x + NEIGHBOR_DX[d];
+              const ny = y + NEIGHBOR_DY[d];
+              if (nx >= 0 && nx < width && ny >= 0 && ny < height && landMask[ny * width + nx] === 1) {
+                landNeighbors++;
+              }
+            }
+            if (landNeighbors === 0) continue;
+
+            let modified = false;
+            const curCellCtrlF = cellCtrl[idx];
+            for (let f = 0; f < numFactions; f++) {
+              if (curCellCtrlF >= 0 && factionAtWarMatrix[f * numFactions + curCellCtrlF] === 0) {
+                continue;
+              }
+              const cellPt = {
+                lon: minLon + (x + 0.5) * meta.dLon,
+                lat: minLat + (y + 0.5) * meta.dLat,
+              };
+              if (
+                cid !== factions[f] &&
+                state.nations[cid]?.alive !== false &&
+                state.nations[cid]?.puppetOf !== factions[f] &&
+                areInHostilities(state, factions[f], cid) &&
+                !canEnterHostileLandAtPoint(state, factions[f], cid, cellPt)
+              ) {
+                continue;
+              }
+              if (curCellCtrlF >= 0 && curCellCtrlF !== f) {
+                const ownerFid = factions[curCellCtrlF];
+                if (
+                  state.nations[ownerFid]?.alive !== false &&
+                  !areAtFullWar(state, factions[f], ownerFid) &&
+                  !canEnterHostileLandAtPoint(state, factions[f], ownerFid, cellPt)
+                ) {
+                  continue;
+                }
+              }
+              let ctrlNeighbors = 0;
+              let sumNeighborW = 0;
+
+              for (let d = 0; d < 8; d++) {
+                const nx = x + NEIGHBOR_DX[d];
+                const ny = y + NEIGHBOR_DY[d];
+                if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
+                const nIdx = ny * width + nx;
+                if (landMask[nIdx] !== 1) continue;
+                if (cellCtrl[nIdx] === f) ctrlNeighbors++;
+                sumNeighborW += snapshotWeights[f * total + nIdx];
+              }
+
+              const unitCount = nearUnitCount[f * total + idx];
+              const nearFriendly = unitCount > 0;
+              const eligible =
+                (nearFriendly && ((unitCount >= 2 && ctrlNeighbors >= 2) || ctrlNeighbors >= 5)) ||
+                ctrlNeighbors >= Math.min(6, landNeighbors);
+
+              if (!eligible) continue;
+
+              // Respect uncaptured enemy urban hold anchors unless directly overwhelmed.
+              let hostileAnchor = 0;
+              for (let o = 0; o < numFactions; o++) {
+                if (o !== f) hostileAnchor += cityAnchorStrength[o * total + idx];
+              }
+              if (hostileAnchor > injections[f * total + idx] + 0.15) continue;
+
+              const avgW = sumNeighborW / landNeighbors;
+              const curW = grid.weights[factions[f]][idx];
+              if (avgW > curW + 1e-4) {
+                const delta = sealRate * (avgW - curW);
+                grid.weights[factions[f]][idx] = curW + delta;
+                if (delta > maxShift) maxShift = delta;
+                modified = true;
+              }
+            }
+
+            if (modified) {
+              let sumW = 0;
+              for (let f = 0; f < numFactions; f++) {
+                sumW += grid.weights[factions[f]][idx];
+              }
+              if (sumW > 1e-8) {
+                const inv = 1.0 / sumW;
+                for (let f = 0; f < numFactions; f++) {
+                  grid.weights[factions[f]][idx] *= inv;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (maxShift > (solveSupply ? 0.003 : 0.012)) {
+      grid.dirty = true;
+    }
+  }
+
+  // Fast wall-clock visual frontline painting path: extract updated contours on dirty grids
+  // without running the full 176-nation BFS + Union-Find supply graph on intermediate animation frames!
+  if (!solveSupply) {
+    for (let g = 0; g < gridIds.length; g++) {
+      const cid = gridIds[g];
+      const grid = state.occupationGrids[cid];
+      if (!grid) continue;
+      if (grid.dirty || (grid.cachedContours.length === 0 && grid.factions.length > 1)) {
+        grid.cachedContours = extractSmoothContours(state, grid, false);
+        grid.dirty = false;
+      }
+    }
+    return;
+  }
+
+  // -------------------------------------------------------------------------
+  // Step 5C: Multi-Modal City & Unit Supply + Empty Pocket Collapse
+  // -------------------------------------------------------------------------
+  const gridDecomps = new Map<NationId, GridComponentDecomposition>();
+  const gridMetas = new Map<NationId, GridStaticMeta>();
+
+  for (let g = 0; g < gridIds.length; g++) {
+    const cid = gridIds[g];
+    const grid = state.occupationGrids[cid];
+    if (!grid || grid.factions.length <= 1) continue;
+    const meta = getGridStaticMeta(grid);
+    gridMetas.set(cid, meta);
+    gridDecomps.set(cid, decomposeGridComponents(grid, meta));
+  }
+
+  const theater = buildSupplyTheaterGraph(state, gridDecomps, gridMetas, carriers, submarines, atWarSet);
+
+  // 1. Solve CityState supply connectivity, encirclement & effective supplyCapacity.
+  const hasBlackoutEffects = state.cyberEffects.some(
+    (e) => e.ability === "CYBER_BLACKOUT" && e.expiresAtTick > state.tick,
+  );
+  for (let i = 0; i < allCities.length; i++) {
+    const city = allCities[i];
+    const isHomelandCapital = city.isCapital && city.countryId === city.controllerId;
+    const isPeacefulUngriddedCore =
+      city.countryId === city.controllerId &&
+      !atWarSet.has(city.countryId) &&
+      !gridDecomps.has(city.countryId);
+
+    if (isHomelandCapital || isPeacefulUngriddedCore) {
+      city.supplyConnected = 1.0;
+      city.encircled = false;
+    } else {
+      const node = getCityTheaterNode(
+        state,
+        city,
+        theater.countryNodeId,
+        theater.gridCompNodeId,
+        gridDecomps,
+        gridMetas,
+        atWarSet,
+      );
+      const root = node >= 0 ? theater.nodeTheaterRoot[node] : -1;
+      const overlandConnected =
+        root >= 0 && doesRootReachFriendlyHomelandCapital(state, theater, root, city.controllerId, atWarSet);
+
+      if (overlandConnected) {
+        city.supplyConnected = 1.0;
+        city.encircled = false;
+      } else {
+        // Check coastal / near friendly CARRIER_GROUP (< 450 km)
+        let carrierConnected = false;
+        let coastalChecked = false;
+        let coastal = false;
+        for (let c = 0; c < carriers.length; c++) {
+          const carrier = carriers[c];
+          if (!areFriendlyForSupply(state, city.controllerId, carrier.nationId, atWarSet)) continue;
+          const dist = haversineKm(city.pos, carrier.pos);
+          if (dist < 450) {
+            if (dist < 320) {
+              carrierConnected = true;
+              break;
+            }
+            if (!coastalChecked) {
+              coastal = isCityCoastal(city);
+              coastalChecked = true;
+            }
+            if (coastal) {
+              carrierConnected = true;
+              break;
+            }
+          }
+        }
+
+        if (carrierConnected) {
+          city.supplyConnected = nationHasTech(state, city.controllerId, "LOGISTICS_T3") ? 1.0 : 0.85;
+          city.encircled = false;
+        } else {
+          // Check airbridge within 1200 km of a friendly STRIKE_WING
+          let airConnected = false;
+          for (let s = 0; s < strikeWings.length; s++) {
+            const wing = strikeWings[s];
+            if (wing.supplyStock < 0.15) continue;
+            if (!areFriendlyForSupply(state, city.controllerId, wing.nationId, atWarSet)) continue;
+            if (haversineKm(city.pos, wing.pos) <= 1200) {
+              airConnected = true;
+              break;
+            }
+          }
+
+          if (airConnected) {
+            city.supplyConnected = nationHasTech(state, city.controllerId, "LOGISTICS_T1") ? 0.85 : 0.72;
+            city.encircled = false;
+          } else {
+            // Un-blockaded coastal port cities (e.g. annexed islands, Kaliningrad, Alaska) stay supplied by merchant sea lanes
+            if (!coastalChecked) {
+              coastal = isCityCoastal(city);
+              coastalChecked = true;
+            }
+            let portBlockaded = false;
+            if (coastal && atWarSet.has(city.controllerId)) {
+              for (let s = 0; s < carriers.length && !portBlockaded; s++) {
+                if (
+                  areNationsAtWar(state, city.controllerId, carriers[s].nationId) &&
+                  haversineKm(city.pos, carriers[s].pos) < 360
+                ) {
+                  portBlockaded = true;
+                }
+              }
+              for (let s = 0; s < submarines.length && !portBlockaded; s++) {
+                if (
+                  areNationsAtWar(state, city.controllerId, submarines[s].nationId) &&
+                  haversineKm(city.pos, submarines[s].pos) < 280
+                ) {
+                  portBlockaded = true;
+                }
+              }
+            }
+            if (coastal && !portBlockaded) {
+              city.supplyConnected = atWarSet.has(city.controllerId) ? 0.88 : 1.0;
+              city.encircled = false;
+            } else {
+              city.encircled = true;
+              city.supplyConnected = 0.15;
+            }
+          }
+        }
+      }
+    }
+
+    const baseCap = city.isCapital ? 90 : city.vp * 4.5;
+    const damageResist = nationHasTech(state, city.controllerId, "LOGISTICS_T4") ? 0.325 : 0.65;
+    let blackoutMult = 1.0;
+    if (hasBlackoutEffects) {
+      for (let e = 0; e < state.cyberEffects.length; e++) {
+        const eff = state.cyberEffects[e];
+        if (
+          eff.ability === "CYBER_BLACKOUT" &&
+          eff.expiresAtTick > state.tick &&
+          eff.actorId !== city.controllerId &&
+          (!eff.targetNationId || eff.targetNationId === city.controllerId) &&
+          haversineKm(eff.center, city.pos) <= eff.radiusKm
+        ) {
+          blackoutMult = nationHasTech(state, city.controllerId, "LOGISTICS_T4") ? 0.5 : 0.15;
+          break;
+        }
+      }
+    }
+
+    city.supplyCapacity =
+      baseCap *
+      clamp(city.nodeHealth, 0.1, 1.0) *
+      (1.0 - damageResist * clamp(city.supplyDamage, 0, 1.0)) *
+      city.supplyConnected *
+      blackoutMult;
+  }
+
+  // 2. Decay empty encircled grid cells without defending units gently (+0.04 * dtHours)
+  //    so pinched-off undefended pockets collapse cleanly!
+  if (dt > 0) {
+    for (let g = 0; g < gridIds.length; g++) {
+      const cid = gridIds[g];
+      const grid = state.occupationGrids[cid];
+      const decomp = gridDecomps.get(cid);
+      const meta = gridMetas.get(cid);
+      if (!grid || !decomp || !meta) continue;
+
+      const countryCities = citiesByCountry.get(cid) ?? [];
+      const placements = placementsByCountry.get(cid) ?? [];
+
+      for (let c = 0; c < decomp.components.length; c++) {
+        const comp = decomp.components[c];
+        const node = theater.gridCompNodeId.get(`${cid}:${comp.id}`);
+        const root = node !== undefined ? theater.nodeTheaterRoot[node] : -1;
+        const reachesCapital =
+          root >= 0 && doesRootReachFriendlyHomelandCapital(state, theater, root, comp.factionId, atWarSet);
+        if (reachesCapital) continue;
+
+        if (isGridComponentSuppliedOrAnchored(state, grid, meta, decomp, comp, carriers, countryCities, atWarSet)) {
+          continue;
+        }
+
+        // Check if any living ground unit defends this pocket component.
+        let hasDefender = false;
+        for (let p = 0; p < placements.length; p++) {
+          const pl = placements[p];
+          if (!areFriendlyForSupply(state, comp.factionId, pl.creditFactionId)) continue;
+          const ux = clamp(Math.floor((normalizeLon(pl.unit.pos.lon) - grid.minLon) / meta.dLon), 0, grid.width - 1);
+          const uy = clamp(Math.floor((pl.unit.pos.lat - grid.minLat) / meta.dLat), 0, grid.height - 1);
+          const uComp = decomp.cellCompId[uy * grid.width + ux];
+          if (uComp === comp.id) {
+            hasDefender = true;
+            break;
+          }
+          // Also check within 55 km of any cell in the pocket.
+          for (let k = 0; k < comp.cells.length; k++) {
+            const idx = comp.cells[k];
+            const lon = grid.minLon + ((idx % grid.width) + 0.5) * meta.dLon;
+            const lat = grid.minLat + (Math.floor(idx / grid.width) + 0.5) * meta.dLat;
+            if (fastTangentKm(pl.unit.pos.lon, pl.unit.pos.lat, lon, lat) < 55) {
+              hasDefender = true;
+              break;
+            }
+          }
+          if (hasDefender) break;
+        }
+        if (hasDefender) continue;
+
+        // Find dominant surrounding controller to absorb the empty pocket.
+        let surrFaction = cid;
+        let bestCount = -1;
+        for (const [surrId, cnt] of comp.boundaryInteriorCounts.entries()) {
+          if (cnt > bestCount) {
+            bestCount = cnt;
+            surrFaction = surrId;
+          }
+        }
+        if (surrFaction === comp.factionId) continue;
+        if (
+          state.nations[comp.factionId]?.alive !== false &&
+          !areNationsAtWar(state, surrFaction, comp.factionId)
+        ) {
+          continue;
+        }
+
+        registerFactionOnGrid(grid, surrFaction);
+        const fArr = grid.weights[comp.factionId];
+        const sArr = grid.weights[surrFaction];
+        const decay = 0.04 * dt;
+
+        for (let k = 0; k < comp.cells.length; k++) {
+          const idx = comp.cells[k];
+          const delta = Math.min(fArr[idx], decay);
+          if (delta > 1e-5) {
+            fArr[idx] -= delta;
+            sArr[idx] += delta;
+            if (delta > 0.002) grid.dirty = true;
+          }
+        }
+      }
+    }
+  }
+
+  // 3. Recompute cached smooth contours whenever grid.dirty is set, and prune completely peaceful grids.
+  for (let g = 0; g < gridIds.length; g++) {
+    const cid = gridIds[g];
+    const grid = state.occupationGrids[cid];
+    if (!grid) continue;
+
+    if (
+      (dt > 0 && grid.dirty && (grid.cachedContours.length === 0 || (state.tick & 1) === 0)) ||
+      (grid.cachedContours.length === 0 && grid.factions.length > 1)
+    ) {
+      grid.cachedContours = extractSmoothContours(state, grid);
+      grid.dirty = false;
+    }
+
+    // Prune grid only if country returned to full peace with zero foreign occupation or hostile units.
+    if (
+      !activeConflictCountries.has(cid) ||
+      (!atWarSet.has(cid) &&
+        grid.cachedContours.length === 0 &&
+        (placementsByCountry.get(cid)?.length ?? 0) === 0)
+    ) {
+      let anyForeignWeight = false;
+      const total = grid.width * grid.height;
+      for (let f = 0; f < grid.factions.length && !anyForeignWeight; f++) {
+        const fid = grid.factions[f];
+        if (fid === cid) continue;
+        const arr = grid.weights[fid];
+        for (let idx = 0; idx < total; idx++) {
+          if (grid.landMask[idx] === 1 && arr[idx] > 0.02) {
+            anyForeignWeight = true;
+            break;
+          }
+        }
+      }
+      if (!atWarSet.has(cid) && !anyForeignWeight && grid.cachedContours.length === 0) {
+        let hasOccupationRecord = false;
+        for (let n = 0; n < nationIds.length; n++) {
+          if (state.nations[nationIds[n]]?.occupations[cid]) {
+            hasOccupationRecord = true;
+            break;
+          }
+        }
+        if (!hasOccupationRecord) {
+          delete state.occupationGrids[cid];
+        }
+      }
+    }
+  }
+
+  // 4. Two-Pass Multi-Modal Unit Supply & Encirclement Solver (with Hub Saturation).
+  const suppliedCitiesByRoot = new Map<number, CityState[]>();
+  const activeSuppliedCities: CityState[] = [];
+  for (let i = 0; i < allCities.length; i++) {
+    const city = allCities[i];
+    if (city.encircled || city.supplyCapacity <= 0.5) continue;
+    activeSuppliedCities.push(city);
+    const node = getCityTheaterNode(
+      state,
+      city,
+      theater.countryNodeId,
+      theater.gridCompNodeId,
+      gridDecomps,
+      gridMetas,
+      atWarSet,
+    );
+    const root = node >= 0 ? theater.nodeTheaterRoot[node] : -1;
+    if (root >= 0) {
+      let arr = suppliedCitiesByRoot.get(root);
+      if (!arr) {
+        arr = [];
+        suppliedCitiesByRoot.set(root, arr);
+      }
+      arr.push(city);
+    }
+  }
+
+  interface UnitSupplyMatch {
+    readonly unit: UnitState;
+    readonly encircled: boolean;
+    readonly hubKey: string | null;
+    readonly hubCapacity: number;
+    readonly rawEfficiency: number;
+  }
+
+  const hubLoad = new Map<string, number>();
+  const matches: UnitSupplyMatch[] = [];
+
+  for (let i = 0; i < allUnits.length; i++) {
+    const u = allUnits[i];
+    if (u.hp <= 0) continue;
+
+    const bp = UNIT_BLUEPRINTS[u.type];
+
+    // Blue-water naval assets & embarked amphibious sea-lift convoys carry onboard at-sea stores.
+    if (bp.domain === "NAVAL" || u.atSea) {
+      u.encircled = false;
+      const hasBlueWaterTech = nationHasTech(state, u.nationId, "LOGISTICS_T3");
+      if (u.atSea) {
+        matches.push({
+          unit: u,
+          encircled: false,
+          hubKey: null,
+          hubCapacity: 100,
+          rawEfficiency: hasBlueWaterTech ? 0.95 : 0.78,
+        });
+        continue;
+      }
+      let hasFriendlyPort = false;
+      let minPortKm = Infinity;
+      for (let c = 0; c < activeSuppliedCities.length; c++) {
+        const city = activeSuppliedCities[c];
+        if (areFriendlyForSupply(state, u.nationId, city.controllerId, atWarSet)) {
+          hasFriendlyPort = true;
+          if (hasBlueWaterTech) break;
+          if (Math.abs(u.pos.lat - city.pos.lat) < 23) {
+            const dist = haversineKm(u.pos, city.pos);
+            if (dist < minPortKm) {
+              minPortKm = dist;
+              if (minPortKm <= 2400) break;
+            }
+          }
+        }
+      }
+      const navalEff = !hasFriendlyPort
+        ? 0.35
+        : hasBlueWaterTech || minPortKm <= 2400
+          ? 1.0
+          : 0.88;
+      matches.push({
+        unit: u,
+        encircled: false,
+        hubKey: null,
+        hubCapacity: 100,
+        rawEfficiency: navalEff,
+      });
+      continue;
+    }
+
+    // Air units draw from friendly airbases/cities within combat radius or carriers within 550 km.
+    if (bp.domain === "AIR") {
+      const airRangeKm = Math.max(650, bp.combatRadiusKm);
+      const maxDLat = airRangeKm / 108;
+      let bestKey: string | null = null;
+      let bestCap = 1;
+      let bestEff = 0;
+
+      for (let c = 0; c < activeSuppliedCities.length; c++) {
+        const city = activeSuppliedCities[c];
+        if (Math.abs(u.pos.lat - city.pos.lat) > maxDLat) continue;
+        if (fastTangentKm(u.pos.lon, u.pos.lat, city.pos.lon, city.pos.lat) > airRangeKm * 1.18) {
+          continue;
+        }
+        if (!areFriendlyForSupply(state, u.nationId, city.controllerId, atWarSet)) continue;
+        const dist = haversineKm(u.pos, city.pos);
+        if (dist > airRangeKm) continue;
+        const eff = city.supplyConnected * (1.0 - 0.28 * Math.pow(dist / airRangeKm, 1.5));
+        if (eff > bestEff) {
+          bestEff = eff;
+          bestKey = `city:${city.id}`;
+          bestCap = city.supplyCapacity;
+        }
+      }
+
+      for (let c = 0; c < carriers.length; c++) {
+        const carrier = carriers[c];
+        if (!areFriendlyForSupply(state, u.nationId, carrier.nationId, atWarSet)) continue;
+        const dist = haversineKm(u.pos, carrier.pos);
+        if (dist > 550) continue;
+        const hasBlueWater = nationHasTech(state, carrier.nationId, "LOGISTICS_T3");
+        const eff = (hasBlueWater ? 1.0 : 0.9) * (1.0 - 0.25 * (dist / 550));
+        if (eff > bestEff) {
+          bestEff = eff;
+          bestKey = `carrier:${carrier.id}`;
+          bestCap = hasBlueWater ? 48 : 32;
+        }
+      }
+
+      if (bestKey !== null) {
+        hubLoad.set(bestKey, (hubLoad.get(bestKey) ?? 0) + bp.supplyDemand);
+        matches.push({
+          unit: u,
+          encircled: false,
+          hubKey: bestKey,
+          hubCapacity: bestCap,
+          rawEfficiency: bestEff,
+        });
+      } else {
+        matches.push({
+          unit: u,
+          encircled: true,
+          hubKey: null,
+          hubCapacity: 0,
+          rawEfficiency: 0,
+        });
+      }
+      continue;
+    }
+
+    // Ground & Strategic surface units: determine reachable theater roots & amphibious beachhead support.
+    const standingCountry = unitCountries.get(u.id) ?? findUnitCountryFast(u.id, u.pos, u.nationId, true);
+    const reachableRoots: number[] = [];
+    let anchoredByTheaterOrBorder = false;
+
+    if (standingCountry !== null) {
+      const grid = state.occupationGrids[standingCountry];
+      const decomp = gridDecomps.get(standingCountry);
+      const meta = gridMetas.get(standingCountry);
+
+      if (!grid || !decomp || !meta) {
+        const standingSov = getBaseTerritorySovereign(state, standingCountry);
+        if (!areNationsAtWar(state, u.nationId, standingSov) && !u.isInsurgent) {
+          const nid = theater.countryNodeId.get(standingCountry);
+          if (nid !== undefined) {
+            const root = theater.nodeTheaterRoot[nid];
+            reachableRoots.push(root);
+            if (doesRootReachFriendlyHomelandCapital(state, theater, root, u.nationId, atWarSet)) {
+              anchoredByTheaterOrBorder = true;
+            }
+          }
+        }
+      } else {
+        const ux = clamp(Math.floor((normalizeLon(u.pos.lon) - grid.minLon) / meta.dLon), 0, grid.width - 1);
+        const uy = clamp(Math.floor((u.pos.lat - grid.minLat) / meta.dLat), 0, grid.height - 1);
+
+        // Check cell under unit plus immediate 8-neighbors so frontline attackers touching their own line stay supplied.
+        for (let dy = -1; dy <= 1; dy++) {
+          const ny = uy + dy;
+          if (ny < 0 || ny >= grid.height) continue;
+          for (let dx = -1; dx <= 1; dx++) {
+            const nx = ux + dx;
+            if (nx < 0 || nx >= grid.width) continue;
+            const nIdx = ny * grid.width + nx;
+
+            if (grid.landMask[nIdx] === 1) {
+              const compId = decomp.cellCompId[nIdx];
+              if (compId >= 0) {
+                const comp = decomp.components[compId];
+                const friendlyCell =
+                  areFriendlyForSupply(state, u.nationId, comp.factionId, atWarSet) ||
+                  (comp.factionId === standingCountry &&
+                    !u.isInsurgent &&
+                    areAlliedOrSame(state, u.nationId, standingCountry));
+                if (friendlyCell) {
+                  const nid = theater.gridCompNodeId.get(`${standingCountry}:${compId}`);
+                  if (nid !== undefined) {
+                    const root = theater.nodeTheaterRoot[nid];
+                    if (!reachableRoots.includes(root)) {
+                      reachableRoots.push(root);
+                      if (doesRootReachFriendlyHomelandCapital(state, theater, root, u.nationId, atWarSet)) {
+                        anchoredByTheaterOrBorder = true;
+                      }
+                    }
+                  }
+                  if (!anchoredByTheaterOrBorder && isBorderHelpfulToFaction(state, grid, meta, comp, u.nationId, atWarSet)) {
+                    anchoredByTheaterOrBorder = true;
+                  }
+                }
+              }
+            } else {
+              const bOwner = meta.borderOwner[nIdx];
+              if (bOwner && areFriendlyForSupply(state, u.nationId, bOwner, atWarSet)) {
+                const bNode = theater.countryNodeId.get(bOwner);
+                if (bNode !== undefined) {
+                  const root = theater.nodeTheaterRoot[bNode];
+                  if (!reachableRoots.includes(root)) {
+                    reachableRoots.push(root);
+                    if (doesRootReachFriendlyHomelandCapital(state, theater, root, u.nationId, atWarSet)) {
+                      anchoredByTheaterOrBorder = true;
+                    }
+                  }
+                } else {
+                  anchoredByTheaterOrBorder = true;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    let bestKey: string | null = null;
+    let bestCap = 1;
+    let bestEff = 0;
+
+    // Candidate 1: Friendly supplied cities within 650 km through friendly-controlled territory (bucketed by theater root!).
+    let bestLongHaulCity: CityState | null = null;
+    let bestLongHaulDist = Infinity;
+
+    for (let r = 0; r < reachableRoots.length; r++) {
+      const rootCities = suppliedCitiesByRoot.get(reachableRoots[r]);
+      if (!rootCities) continue;
+      for (let c = 0; c < rootCities.length; c++) {
+        const city = rootCities[c];
+        if (!areFriendlyForSupply(state, u.nationId, city.controllerId, atWarSet)) continue;
+        anchoredByTheaterOrBorder = true;
+
+        if (Math.abs(u.pos.lat - city.pos.lat) <= 6.1) {
+          const dist = haversineKm(u.pos, city.pos);
+          if (dist <= 650) {
+            const distEff = 1.0 - 0.35 * Math.pow(dist / 650, 1.6);
+            const eff = distEff * city.supplyConnected;
+            if (eff > bestEff) {
+              bestEff = eff;
+              bestKey = `city:${city.id}`;
+              bestCap = city.supplyCapacity;
+            }
+          } else if (bestKey === null && dist < bestLongHaulDist) {
+            bestLongHaulDist = dist;
+            bestLongHaulCity = city;
+          }
+        } else if (bestKey === null) {
+          const dist = fastTangentKm(u.pos.lon, u.pos.lat, city.pos.lon, city.pos.lat);
+          if (dist < bestLongHaulDist) {
+            bestLongHaulDist = dist;
+            bestLongHaulCity = city;
+          }
+        }
+      }
+    }
+
+    // Candidate 2: Friendly CARRIER_GROUP within 380 km for amphibious beachheads!
+    for (let c = 0; c < carriers.length; c++) {
+      const carrier = carriers[c];
+      if (Math.abs(u.pos.lat - carrier.pos.lat) > 3.6) continue;
+      if (!areFriendlyForSupply(state, u.nationId, carrier.nationId, atWarSet)) continue;
+      const dist = haversineKm(u.pos, carrier.pos);
+      if (dist <= 380) {
+        const hasAmphibTech =
+          nationHasTech(state, u.nationId, "LOGISTICS_T3") ||
+          nationHasTech(state, carrier.nationId, "LOGISTICS_T3");
+        const eff = (hasAmphibTech ? 1.0 : 0.86) * (1.0 - 0.3 * (dist / 380));
+        if (eff > bestEff) {
+          bestEff = eff;
+          bestKey = `carrier:${carrier.id}`;
+          bestCap = hasAmphibTech ? 51 : 34;
+        }
+      }
+    }
+
+    // Candidate 3: Long-haul overland rail trunk when connected to friendly theater (> 650 km from hub, e.g. Siberia).
+    if (bestKey === null && anchoredByTheaterOrBorder && bestLongHaulCity !== null) {
+      const inFriendlyCore =
+        standingCountry !== null && areFriendlyForSupply(state, u.nationId, standingCountry);
+      const decayScale = inFriendlyCore ? 2100 : 550;
+      const minFloor = inFriendlyCore ? 0.38 : 0.14;
+      bestEff =
+        clamp(0.64 * Math.exp(-(bestLongHaulDist - 650) / decayScale), minFloor, 0.64) *
+        bestLongHaulCity.supplyConnected;
+      bestKey = `city:${bestLongHaulCity.id}`;
+      bestCap = bestLongHaulCity.supplyCapacity;
+    }
+
+    if (bestKey === null && !anchoredByTheaterOrBorder) {
+      matches.push({
+        unit: u,
+        encircled: true,
+        hubKey: null,
+        hubCapacity: 0,
+        rawEfficiency: 0,
+      });
+    } else {
+      if (bestKey !== null) {
+        hubLoad.set(bestKey, (hubLoad.get(bestKey) ?? 0) + bp.supplyDemand);
+      }
+      matches.push({
+        unit: u,
+        encircled: false,
+        hubKey: bestKey,
+        hubCapacity: bestCap,
+        rawEfficiency: bestKey !== null ? bestEff : 0.35,
+      });
+    }
+  }
+
+  // Pass 2: Apply hub saturation & smooth supplyStock lerp (refill over 12h, drain over 54h).
+  const refillAlpha = dt > 0 ? Math.min(1, dt / 12) : 0;
+  const drainAlpha = dt > 0 ? Math.min(1, dt / 54) : 0;
+
+  for (let i = 0; i < matches.length; i++) {
+    const m = matches[i];
+    const u = m.unit;
+    u.encircled = m.encircled;
+
+    let targetSupply = 0;
+    if (!m.encircled) {
+      let satFactor = 1.0;
+      if (m.hubKey !== null) {
+        const load = hubLoad.get(m.hubKey) ?? 0;
+        const cap = Math.max(1, m.hubCapacity);
+        if (load > cap) {
+          satFactor = clamp(cap / load, 0.2, 1.0);
+        }
+      }
+      targetSupply = clamp(m.rawEfficiency * satFactor, 0, 1);
+    }
+
+    if (dt > 0) {
+      const alpha = targetSupply >= u.supplyStock ? refillAlpha : drainAlpha;
+      u.supplyStock = clamp(u.supplyStock + (targetSupply - u.supplyStock) * alpha, 0, 1);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Core Sovereign Land Held Ratio
+// ---------------------------------------------------------------------------
+
+/**
+ * Returns `1.0` if `occupationGrids[countryId]` does not exist;
+ * otherwise returns the fraction of `landMask === 1` cells where `countryId` holds the highest weight.
+ */
+export function getCoreLandHeldRatio(state: GameState, countryId: NationId): number {
+  const grid = state.occupationGrids[countryId];
+  if (!grid) return 1.0;
+
+  const { width, height, landMask, factions, weights } = grid;
+  const total = width * height;
+  const coreArr = weights[countryId];
+  if (!coreArr) return 0.0;
+
+  let landCount = 0;
+  let heldCount = 0;
+
+  for (let idx = 0; idx < total; idx++) {
+    if (landMask[idx] !== 1) continue;
+    landCount++;
+
+    const coreW = coreArr[idx];
+    let highest = true;
+    for (let f = 0; f < factions.length; f++) {
+      const fid = factions[f];
+      if (fid === countryId) continue;
+      if ((weights[fid]?.[idx] ?? 0) > coreW) {
+        highest = false;
+        break;
+      }
+    }
+    if (highest) heldCount++;
+  }
+
+  return landCount > 0 ? heldCount / landCount : 1.0;
+}

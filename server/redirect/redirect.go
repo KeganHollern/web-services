@@ -22,6 +22,7 @@ var knownSubdomains = map[string]string{
 	"rustpad": "/edit",
 	"share":   "/share",
 	"ping":    "/ping",
+	"hegemon": "/hegemon",
 }
 
 // Subdomain returns Echo middleware that issues HTTP 301 redirects from known
