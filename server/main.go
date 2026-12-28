@@ -58,7 +58,8 @@ func main() {
 
 	// Every proxy in front of this server adds the address it was called from to
 	// X-Forwarded-For, and only ours have private addresses. So the last public one is
-	// the visitor. Without this, Echo believes the first one, which anyone can make up.
+	// the visitor. The ones before it can be made up. Without this, Echo takes the
+	// address of the last proxy, which is the same for everybody.
 	e.IPExtractor = echo.ExtractIPFromXFFHeader()
 
 	// Global Middleware
