@@ -67,12 +67,34 @@ function emitWebpVariants(): Plugin {
   };
 }
 
-// Generates web/dist/rss.xml from MDX frontmatter under src/pages/blog/posts.
-// Mirrors the visibility/slug/description filter used by the runtime post
-// loader so the feed and the rendered blog stay in sync.
+type Post = { slug: string; title: string; description: string; image?: string; date: Date };
+
+// The blog posts everyone can see, newest first. Mirrors the visibility/slug/description filter used by
+// the runtime post loader, so that what is made from them stays in sync with the rendered blog.
+async function readPosts(): Promise<Post[]> {
+  const postsDir = path.resolve(__dirname, 'src/pages/blog/posts');
+  const names = await fs.readdir(postsDir, { recursive: true });
+  const posts: Post[] = [];
+  for (const name of names.filter((file) => file.endsWith('.mdx')).sort()) {
+    const { data } = matter(await fs.readFile(path.join(postsDir, name), 'utf8'));
+    if (!(data.visible ?? true)) continue;
+
+    const slug: string = data.slug ?? path.basename(name, '.mdx');
+    const description: string = (data.description ?? '').toString().trim();
+    if (!slug || !description) continue;
+
+    const title: string = data.title ?? slug.replaceAll('-', ' ');
+    // check-blog-frontmatter.mjs has made sure that every date can be read.
+    posts.push({ slug, title, description, image: data.image, date: new Date(data.date) });
+  }
+  return posts.sort((a, b) => b.date.getTime() - a.date.getTime());
+}
+
+const escapeXml = (s: string): string =>
+  s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+
+// Generates web/dist/rss.xml from the blog posts.
 function generateRssFeed(): Plugin {
-  const escapeXml = (s: string): string =>
-    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
   const cdata = (s: string): string =>
     `<![CDATA[${s.replace(/]]>/g, ']]]]><![CDATA[>')}]]>`;
 
@@ -83,43 +105,8 @@ function generateRssFeed(): Plugin {
       order: 'post',
       sequential: true,
       async handler() {
-        const postsDir = path.resolve(__dirname, 'src/pages/blog/posts');
         const outDir = path.resolve(__dirname, 'dist');
-
-        const mdxFiles: string[] = [];
-        async function walk(dir: string): Promise<void> {
-          const entries = await fs.readdir(dir, { withFileTypes: true });
-          for (const entry of entries) {
-            const full = path.join(dir, entry.name);
-            if (entry.isDirectory()) await walk(full);
-            else if (entry.isFile() && entry.name.endsWith('.mdx')) mdxFiles.push(full);
-          }
-        }
-        await walk(postsDir);
-
-        type Item = { slug: string; title: string; description: string; date: Date };
-        const items: Item[] = [];
-
-        for (const file of mdxFiles) {
-          const raw = await fs.readFile(file, 'utf8');
-          const { data } = matter(raw);
-
-          const visible = data.visible ?? true;
-          if (!visible) continue;
-
-          const slug: string = data.slug ?? path.basename(file, '.mdx');
-          const description: string = (data.description ?? '').toString().trim();
-          if (!slug || !description) continue;
-
-          const title: string = data.title ?? slug.replaceAll('-', ' ');
-          const rawDate = data.date;
-          const date = rawDate instanceof Date ? rawDate : new Date(rawDate);
-          if (Number.isNaN(date.getTime())) continue;
-
-          items.push({ slug, title, description, date });
-        }
-
-        items.sort((a, b) => b.date.getTime() - a.date.getTime());
+        const items = await readPosts();
 
         const lastBuildDate = new Date().toUTCString();
         const itemsXml = items.map((it) => {
@@ -170,7 +157,6 @@ function generateBlogMetaPages(): Plugin {
       order: 'post',
       sequential: true,
       async handler() {
-        const postsDir = path.resolve(__dirname, 'src/pages/blog/posts');
         const outDir = path.resolve(__dirname, 'dist');
         const indexPath = path.join(outDir, 'index.html');
 
@@ -181,30 +167,7 @@ function generateBlogMetaPages(): Plugin {
           return;
         }
 
-        const mdxFiles: string[] = [];
-        async function walk(dir: string): Promise<void> {
-          const entries = await fs.readdir(dir, { withFileTypes: true });
-          for (const entry of entries) {
-            const full = path.join(dir, entry.name);
-            if (entry.isDirectory()) await walk(full);
-            else if (entry.isFile() && entry.name.endsWith('.mdx')) mdxFiles.push(full);
-          }
-        }
-        await walk(postsDir);
-
-        for (const file of mdxFiles) {
-          const raw = await fs.readFile(file, 'utf8');
-          const { data } = matter(raw);
-
-          const visible = data.visible ?? true;
-          if (!visible) continue;
-
-          const slug: string = data.slug ?? path.basename(file, '.mdx');
-          const description: string = (data.description ?? '').toString().trim();
-          if (!slug || !description) continue;
-
-          const title: string = data.title ?? slug.replaceAll('-', ' ');
-          const image: string = data.image ?? SITE_DEFAULT_OG_IMAGE;
+        for (const { slug, title, description, image = SITE_DEFAULT_OG_IMAGE } of await readPosts()) {
           const html = fillHead(baseHtml, {
             title,
             description,
@@ -243,6 +206,36 @@ function generateGameMetaPages(): Plugin {
   };
 }
 
+// Emits dist/sitemap.xml, the list of pages search engines should know about. public/robots.txt points to it.
+function generateSitemap(): Plugin {
+  // Armistice is an app of its own, so it isn't one of gamePages.
+  const pages = ['/', '/blog', '/armistice/', ...Object.values(gamePages).map((game) => game.path), '/secret', '/edit', '/share'];
+
+  return {
+    name: 'generate-sitemap',
+    apply: 'build',
+    closeBundle: {
+      order: 'post',
+      sequential: true,
+      async handler() {
+        const urls = [
+          ...pages.map((page) => `  <url><loc>${SITE}${page}</loc></url>`),
+          ...(await readPosts()).map(
+            ({ slug, date }) =>
+              `  <url><loc>${escapeXml(`${SITE}/blog/${slug}`)}</loc><lastmod>${date.toISOString().slice(0, 10)}</lastmod></url>`,
+          ),
+        ];
+        const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+${urls.join('\n')}
+</urlset>
+`;
+        await fs.writeFile(path.resolve(__dirname, 'dist/sitemap.xml'), xml);
+      },
+    },
+  };
+}
+
 const compileMdx = mdx({
   providerImportSource: '@mdx-js/react',
   remarkPlugins: [remarkGfm, remarkFrontmatter, remarkMdxFrontmatter],
@@ -272,6 +265,7 @@ export default defineConfig({
     generateRssFeed(),
     generateBlogMetaPages(),
     generateGameMetaPages(),
+    generateSitemap(),
   ],
   resolve: {
     alias: {
