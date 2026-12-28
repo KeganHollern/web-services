@@ -1,13 +1,16 @@
 package game
 
 import (
+	"bytes"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v4/middleware"
 )
 
 func server(t *testing.T) *echo.Echo {
@@ -92,5 +95,20 @@ func TestOwns(t *testing.T) {
 		if got := Owns(c); got != want {
 			t.Errorf("Owns(%s) = %v, want %v", path, got, want)
 		}
+	}
+}
+
+func TestRoomCodesStayOutOfTheLog(t *testing.T) {
+	e := server(t)
+	var log bytes.Buffer
+	e.Use(HideQuery, middleware.LoggerWithConfig(middleware.LoggerConfig{Output: &log})) //nolint:staticcheck // the one that main.go uses
+	for _, target := range []string{"/armistice/?room=ABC123", "/armistice?room=ABC123", "/other?page=2"} {
+		e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, target, nil))
+	}
+	if strings.Contains(log.String(), "ABC123") {
+		t.Errorf("a room code is in the log: %s", log.String())
+	}
+	if !strings.Contains(log.String(), `"uri":"/armistice/"`) || !strings.Contains(log.String(), `"uri":"/other?page=2"`) {
+		t.Errorf("the rest of the log should stay as it was: %s", log.String())
 	}
 }

@@ -9,6 +9,7 @@ Go backend using the [Echo](https://echo.labstack.com/) framework. Serves the fr
 - `/api/share/room` — create a P2P relay room
 - `/api/share/room/:id` (WebSocket) — peer relay for screen sharing (opaque ciphertext only)
 - `/api/share/turn` — ICE server config for optional TURN relay fallback
+- `/api/game/ws` (WebSocket) — introduces two players of Armistice; see [api/game/README.md](api/game/README.md)
 
 ## Configuration
 
@@ -23,6 +24,6 @@ Server is configured via environment variables:
 | `TURN_USERNAME` | No | Static TURN username (used when `TURN_SECRET` is not set) |
 | `TURN_PASSWORD` | No | Static TURN password (used when `TURN_SECRET` is not set) |
 | `TURN_TTL_SECONDS` | No | Lifetime of minted TURN credentials, default 3600 |
-| `STUN_URLS` | No | STUN URLs to include alongside TURN, default `stun:stun.l.google.com:19302` |
+| `STUN_URLS` | No | STUN URLs to include alongside TURN and for games, default `stun:stun.l.google.com:19302` |
 
 If `MONGO_URI` and `MONGO_DB` are not set, the secret store falls back to in-memory storage (secrets won't persist across restarts).

@@ -50,6 +50,19 @@ func Owns(c echo.Context) bool {
 	return p == home || strings.HasPrefix(p, home+"/")
 }
 
+// HideQuery keeps the room codes of invite links (/armistice/?room=CODE) out of
+// the request log. It has to run before the logger.
+func HideQuery(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		if Owns(c) {
+			// Only the log uses this field. The address itself is in URL.
+			req := c.Request()
+			req.RequestURI = req.URL.EscapedPath()
+		}
+		return next(c)
+	}
+}
+
 func serve(dir string) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		// Clean also removes every "..", so the file is always inside dir.
