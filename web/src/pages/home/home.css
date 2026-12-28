@@ -13,6 +13,12 @@
     }
 }
 
+@media (prefers-reduced-motion: no-preference) {
+    html:has(.home) {
+        scroll-behavior: smooth;
+    }
+}
+
 .home-face {
     cursor: pointer;
 
@@ -46,23 +52,22 @@
     display: flex;
     flex-wrap: wrap;
     justify-content: space-between;
-    column-gap: 0.25em;
     margin-block-start: 0.75rem;
-    font-size: 10.8vw;
+    font-size: 13.4vw;
     line-height: 1.02;
 
     a[data-on] {
         color: var(--red);
     }
 
-    /* Two rows on narrow screens: a line break after the fourth word. */
+    /* Two rows on narrow screens: a line break after the third word. */
     &::before {
         content: "";
         order: 1;
         flex-basis: 100%;
     }
 
-    li:nth-child(n + 5) {
+    li:nth-child(n + 4) {
         order: 2;
     }
 }
@@ -117,6 +122,12 @@
     }
 }
 
+/* A jump here stops with the first game in the strip that is being read (use-reading.ts). */
+#games {
+    padding-block-start: 3rem;
+    scroll-margin-block-start: calc(70svh - 7rem - clamp(1.25rem, 3vw, 3.5rem));
+}
+
 .home-foot {
     display: flex;
     flex-wrap: wrap;
@@ -156,9 +167,8 @@
 
     .home-words {
         flex-wrap: nowrap;
-        column-gap: 0.35em;
         margin-block-start: 1rem;
-        font-size: 5.4vw;
+        font-size: 6.8vw;
 
         &::before {
             content: none;

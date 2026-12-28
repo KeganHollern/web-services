@@ -10,7 +10,8 @@ Feel free to open a PR and make changes, but if you do anything complex I won't 
 
 - **Frontend** — React + TypeScript SPA built with Vite (`web/`)
 - **Backend** — Go server using Echo, serves the SPA and API routes (`server/`)
-- **Docker** — Multi-stage Dockerfile builds both frontend and backend into a single Alpine image
+- **Game** — Armistice, a space strategy game with its own packages and build (`game/`). The server sends it at `/armistice/`
+- **Docker** — Multi-stage Dockerfile builds all three into a single Alpine image
 
 ## Services
 
@@ -22,6 +23,7 @@ Feel free to open a PR and make changes, but if you do anything complex I won't 
 | edit | Done | Collaborative markdown editor |
 | share | Done | Zero-trust P2P screen sharing via WebRTC (server relays opaque ciphertext only) |
 | ping | WIP | Ping game |
+| armistice | Done | Space strategy game against the computer or another player. Online, the two browsers talk to each other directly |
 
 ## Dependencies
 

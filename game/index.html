@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>%PAGE_TITLE%</title>
+    <meta
+      name="description"
+      content="A space strategy game about a war over 40 worlds, for one or two players."
+    />
+    <meta name="theme-color" content="#000000" />
+    <!-- Icons and the link picture are made by tools/logo. Vite puts the game's folder in front of
+         these addresses. -->
+    <link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="icon" href="/favicon.png" type="image/png" sizes="96x96" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="/site.webmanifest" />
+    <!-- Shared links. Most sites only show the picture when its address is complete. -->
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="Armistice" />
+    <meta
+      property="og:description"
+      content="A space strategy game about a war over 40 worlds, for one or two players."
+    />
+    <meta property="og:image" content="https://lystic.dev/armistice/link-preview.jpg" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="The game's title next to a warship in space" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <style>
+      /* Orbitron (SIL OFL) — display face for the headers. Self-hosted
+         from public/fonts so there's no runtime dependency on a font CDN. This
+         is the variable woff2 (covers the full 400–900 weight axis). */
+      @font-face {
+        font-family: 'Orbitron';
+        src: url('/fonts/Orbitron.woff2') format('woff2');
+        font-weight: 400 900;
+        font-display: swap;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        height: 100%;
+        background: #000;
+        overflow: hidden;
+      }
+      #app {
+        width: 100vw;
+        height: 100vh;
+      }
+      #app canvas {
+        display: block;
+      }
+      /* HUD lives on a separate DOM root from the canvas (architecture.md:
+         Solid for per-frame HUD updates). pointer-events:none so the overlay
+         never intercepts orbit/free-camera input on the canvas below. */
+      #hud {
+        position: fixed;
+        inset: 0;
+        pointer-events: none;
+        z-index: 100;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+        color: #eaf6ff;
+        /* Anime/cel-shaded theme accents — shared across all HUD panels
+           (see src/ui/theme.ts). Exposed as custom properties so future
+           inline styles can reference them via var(). */
+        --hud-accent: #5fe6ff;
+        --hud-accent-warm: #ffb733;
+        -webkit-font-smoothing: antialiased;
+      }
+      /* Crisp text rendering for the Orbitron display headers. */
+      #hud h1 {
+        -webkit-font-smoothing: antialiased;
+      }
+      /* Holographic-cyan scrollbars for the scrolling HUD panels, replacing the
+         default grey so the overlay reads as one themed surface. */
+      #hud ::-webkit-scrollbar {
+        width: 8px;
+        height: 8px;
+      }
+      #hud ::-webkit-scrollbar-track {
+        background: rgba(95, 230, 255, 0.04);
+      }
+      #hud ::-webkit-scrollbar-thumb {
+        background: rgba(95, 230, 255, 0.28);
+        border-radius: 4px;
+      }
+      #hud ::-webkit-scrollbar-thumb:hover {
+        background: rgba(95, 230, 255, 0.45);
+      }
+      #hud ::selection {
+        background: rgba(95, 230, 255, 0.3);
+        color: #ffffff;
+      }
+      #hud button,
+      #hud [role='checkbox'] {
+        touch-action: manipulation;
+      }
+      #hud button:focus-visible,
+      #hud [tabindex]:focus-visible,
+      #hud select:focus-visible,
+      #hud input:focus-visible {
+        outline: 2px solid var(--hud-accent);
+        outline-offset: 3px;
+      }
+      #hud [role='checkbox']:focus-visible {
+        background: rgba(95, 230, 255, 0.12);
+      }
+      @media (max-width: 760px) {
+        #hud [data-testid='music-player-title'] {
+          display: none;
+        }
+        /* A selected world's controls take precedence over the overview on
+           narrow windows; keep the canvas available to select another world. */
+        #hud:has(
+            [data-testid='planet-panel-body'],
+            [data-testid='fleet-panel-body-single'],
+            [data-testid='fleet-panel-body-multi']
+          )
+          [data-testid='galaxy-hud'] {
+          visibility: hidden;
+        }
+      }
+      @media (max-width: 560px) {
+        #hud [data-testid='time-control-bar'] {
+          left: 12px !important;
+          transform: none !important;
+          max-width: calc(100vw / var(--ui-scale, 1) - 112px);
+        }
+        #hud [data-testid='time-control-bar'] button {
+          min-width: 0 !important;
+          padding-inline: 5px !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app"></div>
+    <div id="hud"></div>
+    <!-- Seen while the first script is on its way, or when it can't be fetched. The script itself
+         takes this away. -->
+    <div
+      id="boot"
+      role="status"
+      style="
+        position: fixed;
+        inset: 0;
+        display: none;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 20px;
+        padding: 16px;
+        text-align: center;
+        font:
+          15px / 1.5 ui-monospace,
+          SFMono-Regular,
+          Menlo,
+          Consolas,
+          monospace;
+        color: #aad0ec;
+      "
+    >
+      Loading…
+    </div>
+    <script>
+      {
+        const boot = document.getElementById('boot');
+        const show = () => (boot.style.display = 'flex');
+        // A quick start shouldn't flash a word on the screen.
+        setTimeout(show, 300);
+        const onError = (event) => {
+          if (event.target.tagName !== 'SCRIPT' || !boot.isConnected) return;
+          const reload = document.createElement('button');
+          reload.textContent = 'Try again';
+          reload.style.cssText =
+            'padding: 10px 16px; font: inherit; color: inherit; background: none; border: 1px solid; border-radius: 4px; cursor: pointer';
+          reload.onclick = () => location.reload();
+          boot.replaceChildren(
+            "The game couldn't be loaded. Check your connection and try again.",
+            reload,
+          );
+          show();
+        };
+        addEventListener('error', onError, true);
+      }
+    </script>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

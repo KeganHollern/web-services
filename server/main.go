@@ -13,9 +13,11 @@ import (
 
 	"github.com/KeganHollern/web-services/server/api"
 	"github.com/KeganHollern/web-services/server/api/editor"
+	gameapi "github.com/KeganHollern/web-services/server/api/game"
 	"github.com/KeganHollern/web-services/server/api/secret"
 	"github.com/KeganHollern/web-services/server/api/share"
 	"github.com/KeganHollern/web-services/server/db"
+	"github.com/KeganHollern/web-services/server/game"
 	"github.com/KeganHollern/web-services/server/redirect"
 	"github.com/labstack/echo/v4"
 	"github.com/labstack/echo/v4/middleware"
@@ -54,7 +56,14 @@ func main() {
 	// Echo instance
 	e := echo.New()
 
+	// Every proxy in front of this server adds the address it was called from to
+	// X-Forwarded-For, and only ours have private addresses. So the last public one is
+	// the visitor. The ones before it can be made up. Without this, Echo takes the
+	// address of the last proxy, which is the same for everybody.
+	e.IPExtractor = echo.ExtractIPFromXFFHeader()
+
 	// Global Middleware
+	e.Use(game.HideQuery)
 	e.Use(middleware.Logger()) //nolint:staticcheck // pre-existing; migration to RequestLogger is out of scope here
 	e.Use(middleware.Recover())
 
@@ -89,9 +98,12 @@ func main() {
 	e.GET("/feed", serveRSS)
 	e.GET("/feed/", serveRSS)
 
+	// Serve the game, which is an app of its own
+	game.Register(e, "dist/armistice")
+
 	// Serve react SPA
 	e.Use(middleware.StaticWithConfig(middleware.StaticConfig{
-		Skipper:    nil,
+		Skipper:    game.Owns,
 		Root:       "dist",
 		Index:      "index.html",
 		HTML5:      true, // send not-found files to SPA (react) to handle routing
@@ -139,8 +151,11 @@ func main() {
 	// Initialize share relay hub (in-memory only; see server/api/share/README.md)
 	shareHub := share.NewHub()
 
+	// Initialize the hub that connects two players (in-memory only; see server/api/game/README.md)
+	gameHub := gameapi.NewHub()
+
 	// Serve APIs
-	api.Register(e, secretStore, editorHub, shareHub)
+	api.Register(e, secretStore, editorHub, shareHub, gameHub)
 
 	// Graceful shutdown: persist all rooms on SIGINT/SIGTERM
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

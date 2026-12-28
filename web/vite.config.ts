@@ -303,6 +303,8 @@ export default defineConfig({
         changeOrigin: true,
         ws: true,
       },
+      // The game is an app of its own: `pnpm dev --port 5174 --base=/armistice/` in game/.
+      '/armistice': { target: 'http://localhost:5174', ws: true },
       // Blog covers live in Git LFS and their .webp sizes only exist after a build.
       // Set COVERS_FROM=https://lystic.dev to borrow the live ones in dev.
       ...(process.env.COVERS_FROM && {

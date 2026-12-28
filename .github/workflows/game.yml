@@ -1,0 +1,57 @@
+name: Game
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "game/**"
+      - ".github/workflows/game.yml"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: game
+
+jobs:
+  test:
+    name: Lint, types and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: game/.nvmrc
+          cache: pnpm
+          cache-dependency-path: game/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm test:coverage
+
+  # Both players of an online game calculate everything themselves, so every
+  # browser has to come to exactly the same result (game/docs/determinism.md).
+  same-result:
+    name: Same result in every browser
+    # Playwright can't install its browsers on 26.04 yet.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: game/.nvmrc
+          cache: pnpm
+          cache-dependency-path: game/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec playwright install --with-deps chromium firefox
+      - run: pnpm test:determinism

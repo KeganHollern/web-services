@@ -9,8 +9,7 @@ export const words = [
     { id: "secret", name: "Secret", href: "/secret", art: "/art/secret.webp" },
     { id: "edit", name: "Editor", href: "/edit", art: "/art/editor.webp" },
     { id: "share", name: "Share", href: "/share", art: "/art/share.webp" },
-    { id: "ping", name: "Ping", href: "/ping", art: "/art/ping.webp" },
-    { id: "hegemon", name: "Hegemon", href: "/hegemon", art: "/art/hegemon.webp" },
+    { id: "games", name: "Games", href: "#games", art: "/art/games.webp" },
     {
         id: "projects",
         name: "Projects",
@@ -25,6 +24,28 @@ export const story = {
     cheats: "cheating-in-escape-from-tarkov-is-easy",
     mods: "manipulating-vehicle-locality",
 };
+
+/** Games that can be played on this site. */
+export const games = [
+    {
+        name: "Armistice",
+        href: "/armistice/",
+        line: "Build fleets and take worlds, against the computer or a friend.",
+        art: "/art/armistice.webp",
+    },
+    {
+        name: "Hegemon",
+        href: "/hegemon",
+        line: "Pick any country in November 2024 and run it, wars included.",
+        art: "/art/hegemon.webp",
+    },
+    {
+        name: "Ping",
+        href: "/ping",
+        line: "One button. Keep the ball off the floor.",
+        art: "/art/ping.webp",
+    },
+];
 
 export const projects = [
     {

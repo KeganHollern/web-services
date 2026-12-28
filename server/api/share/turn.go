@@ -55,7 +55,8 @@ const (
 	turnCredName   = "lystic-share"
 )
 
-func defaultStunURLs() []string {
+// StunURLs returns the servers that tell a browser its public address.
+func StunURLs() []string {
 	if v := strings.TrimSpace(os.Getenv("STUN_URLS")); v != "" {
 		return splitCSV(v)
 	}
@@ -112,7 +113,7 @@ func registerTurn(g *echo.Group) {
 			return echo.NewHTTPError(http.StatusServiceUnavailable, "relay not configured")
 		}
 
-		stun := defaultStunURLs()
+		stun := StunURLs()
 		servers := make([]iceServer, 0, 2)
 		if len(stun) > 0 {
 			servers = append(servers, iceServer{URLs: stun})

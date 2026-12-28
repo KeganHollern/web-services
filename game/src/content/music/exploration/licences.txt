@@ -1,0 +1,115 @@
+Where this music comes from and what its makers allow. Pages read and copied on December 26, 2026.
+The full licence texts are in this folder (cc0-1.0-legalcode.txt and cc-by-4.0-legalcode.txt).
+Cut and levelled with scripts/music/make-calm.mjs, which also has the exact cuts.
+
+===== https://archive.org/details/MusopenKickstarterRecordingsLossless =====
+
+Title: Musopen Kickstarter Recordings Lossless
+Creator: Aaron Dunn
+Uploader: Musopen's own account
+Published: 2012-08-08
+License: http://creativecommons.org/publicdomain/zero/1.0/  (CC0 1.0)
+Text on the page: "Public Domain classical music recorded from Musopen.org
+http://www.kickstarter.com/projects/Musopen/record-and-release-free-music-without-copyrights
+Project and website by: Aaron Dunn"
+
+Why the recordings are free: Aaron Dunn founded Musopen, which collected money in 2010 to have this
+music recorded and given away. He uploaded the recordings himself and marked them CC0.
+A volunteer's copy (https://archive.org/details/MusopenCollectionAsFlac) carries the Public Domain
+Mark instead. For the two Borodin pieces that copy was compared with this one: every sample is equal.
+
+----- dvorak-lento.ogg -----
+
+The piece: Antonín Dvořák died in 1904; the quartet was published in 1894.
+The file: Musopen DVD (lossless).zip, "String Quartets/Dvorak - American in F major/... II. Lento.m4a"
+sha256 of the original: 6b7724d54fea8a393072d6a3a41d07abfac9bb7ad20e08bebb2553771c0a2f57
+Used: the second half, to the end.
+
+----- borodin-steppes.ogg -----
+
+The piece: Alexander Borodin died in 1887; the piece was published in 1882.
+The file: Musopen DVD (lossless).zip, "Borodin - In The Steppes Of Central Asia/In The Steppes of Central Asia.m4a"
+sha256 of the original: e3e31581efcca50823666cacb2c52c47a042a68d11bc72dfca4beab854aaaeb5
+Used: the last part, from the return of the tune in the strings to the end.
+
+===== https://opengameart.org/content/star-on-the-horizon =====
+
+Star On The Horizon
+Author: vitalezzz
+Tuesday, March 1, 2022 - 17:30
+Tags: orchestral, soundtrack, Sci-Fi, space
+License(s): CC0
+Orchestral music
+Copyright/Attribution Notice: Vitalezzz - Star On The Horizon
+File(s): star_on_the_horizon.mp3 6.4 Mb, star_on_the_horizon.wav 35.4 Mb
+
+The maker put it there from his own account.
+
+----- star-on-the-horizon.ogg -----
+
+The piece: new, by the same maker.
+The file: star_on_the_horizon.wav
+sha256 of the original: d948a9e32c05945f75987052d4514023221f758e8cd82ee11fbd77a5d30222fc
+Used: the second half, to the end.
+
+===== https://incompetech.com/music/royalty-free/pieces.json (the catalogue entry) =====
+
+{
+  "title": "Lost Time",
+  "filename": "Lost Time.mp3",
+  "length": "00:03:47",
+  "instruments": "Violas, Cellos, Basses",
+  "genre": "22",
+  "bpm": "55",
+  "description": "Is someone dying onscreen, but you still need some dialog so you can't go up against a solo oboe (the universal musical shorthand for death scenes)? We got this! Dark and moving, this piece will make you cry and not get in the way of those final bits of dialog! Also useful for sullen montage sequences of clergy activities.",
+  "feel": "Somber, Dark",
+  "uploaded": "2015-04-27",
+  "isrc": "USUAN1500032",
+  "collection": "36",
+  "sheetmusic": null,
+  "video": "https://youtu.be/RTEZyyGYvw8",
+  "itunes": "https://itunes.apple.com/us/album/lost-time/id1114513123?i=1114513237",
+  "filmmusicURL": null,
+  "url": "https://incompetech.com/music/royalty-free/mp3-royaltyfree/Lost%20Time.mp3",
+  "license": "https://creativecommons.org/licenses/by/4.0/",
+  "credit": "\"Lost Time\" Kevin MacLeod (incompetech.com)\nLicensed under Creative Commons: By Attribution 4.0 License\nhttp://creativecommons.org/licenses/by/4.0/"
+}
+
+===== https://incompetech.com/music/royalty-free/faq.html (parts about credit and rights) =====
+
+ Crediting
+ How do I place a credit for this music in my project?
+ Title Kevin MacLeod (incompetech.com)
+Licensed under Creative Commons: By Attribution 4.0
+https://creativecommons.org/licenses/by/4.0/
+ It is important that you replace the word Title with the
+ Actual Title of the piece that you are using!
+ The Licenses page has a quick copy-paste feature that makes it all very easy!
+ Do I have to put the credit where people can see it?
+ Yes. Credits change from media to media - but in general a credit needs to be placed such that a person who wants to know where the music came from should have no difficulty in finding it.
+ A reasonable effort may be expended (e.g. clicking on a credits option) but the credit should not be obscured.
+ Some common examples...
+ Videos — YouTube and Vimeo credits should be placed in the video description.
+ Streaming — On your profile page, add a "Music" section to place the credits. [More Info]
+ Video Games — Most commonly, credits are placed on a "Credits" screen found in the settings menu. If you expect your game to be streamed, email me and I'll try to whitelist the title.
+ Live Production — Credits should be placed in the program for the production. If no program exists, a voice announcement can be made.
+ Films — Credits should be placed in the credits portion of the film, either before or after the main film section.
+ Podcast/Audio Production — Credits should be voiced – usually at the end of the production.
+ TV/Radio Ads — It is more common to purchase a Standard License , but credits may be shown visually in the production, or done as a voice-over in audio-only media.
+ What if I cannot credit you?
+ If you are interested in using a piece in a television broadcast or radio commercial, or some other format where credits are impossible, obtain a Standard License .
+ How do you prove to the powers-that-be that the music is clear, then?
+ Print out the actual license: https://creativecommons.org/licenses/by/4.0/legalcode.en .
+ Print out the page from my site that shows the piece of music that you are using. Make sure that it includes the URL and also the CC logo at the bottom of the screen.
+
+----- lost-time.ogg -----
+
+The piece: new, by the same maker.
+The file: Lost Time.mp3
+sha256 of the original: c6c06198854392d729d965fc531cff8b3580c177944a1f7c8542b99edf3f7f65
+Used: the last two thirds, to the end.
+
+----- letter-to-earth.ogg -----
+
+Written and played by scripts/music/exploration.mjs in this repo, without samples or recordings
+from anywhere else.

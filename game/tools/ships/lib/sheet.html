@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>ship sheet</title>
+<style>
+  body {
+    margin: 0;
+    background: #000;
+    overflow: hidden;
+  }
+  canvas {
+    display: block;
+  }
+  .label {
+    position: absolute;
+    font:
+      12px ui-monospace,
+      monospace;
+    color: #9fb0c4;
+    padding: 6px 8px;
+    white-space: pre;
+  }
+  .dark {
+    color: #333;
+  }
+</style>
+<script type="importmap">
+  {
+    "imports": {
+      "three": "/node_modules/three/build/three.module.js",
+      "three/examples/jsm/": "/node_modules/three/examples/jsm/"
+    }
+  }
+</script>
+<body>
+  <script type="module" src="./sheet-page.mjs"></script>
+</body>
