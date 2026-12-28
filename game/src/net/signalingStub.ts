@@ -5,7 +5,7 @@
 //
 //   - `hostRoom(payload)`  → fabricates a Crockford room ID and emits `created`
 //     immediately (the host renders the id, sits in `waiting`). It does NOT
-//     auto-progress to `connecting`/`connected`: with no real Worker there is
+//     auto-progress to `connecting`/`connected`: with no real relay there is
 //     no real guest to wait for, so a host parks on the room ID (the connect →
 //     bootstrap path is driven by the `__simulate*` hooks, which the controller
 //     unit tests use to exercise the host state machine).
@@ -155,10 +155,8 @@ export interface StubGuestSession extends GuestSession {
 // `StubHostSession`/`StubGuestSession` are covariant subtypes of the base
 // return types.
 export interface StubSignalingClient {
-  // `turnstileToken` is accepted for `SignalingClient` compatibility but ignored
-  // — the stub has no Worker to verify against (SECURITY gate is real-client only).
-  hostRoom(payload: HostBootstrapPayload | null, turnstileToken?: string): StubHostSession;
-  joinRoom(roomId: string, turnstileToken?: string): StubGuestSession;
+  hostRoom(payload: HostBootstrapPayload | null): StubHostSession;
+  joinRoom(roomId: string): StubGuestSession;
 }
 
 // -----------------------------------------------------------------------------

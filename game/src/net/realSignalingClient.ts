@@ -1,35 +1,26 @@
-// Real Worker-backed `SignalingClient` — the production replacement for
+// Real relay-backed `SignalingClient` — the production replacement for
 // `signalingStub.ts`. It implements the lobby-facing `SignalingClient` seam
 // (signaling.ts) by composing the single-handshake primitives `connectAsHost` /
 // `connectAsGuest` (peer.ts), which negotiate a real `RTCDataChannel` through
-// the signaling Worker. With this swapped in (main.ts injects it
+// the relay. With this swapped in (main.ts injects it
 // into `mountLobbyRoot`), the host/guest lobby flow reaches a live `WebRtcPeer`
 // and `onPeerReady` fires for real — the moment the lobby hands the connected
 // peer up for the `[LocalHumanPeer, WebRtcPeer]` bootstrap (lobby.md).
 //
 // ── What this layer adds over the primitives ──
 //   - Projects the connect callbacks (`onRoomCreated`, `onGuestJoined`,
-//     `onBootstrap`) + the resolved `Peer` into the four lobby-facing moments
-//     of `HostSession` / `GuestSession` (signaling.ts).
+//     `onGuestLeft`, `onBootstrap`) + the resolved `Peer` into the lobby-facing
+//     moments of `HostSession` / `GuestSession` (signaling.ts).
 //   - `close()` aborts an in-flight handshake (host backout / guest cancel) via
 //     an `AbortController` wired to the connect primitive's `signal` (peer.ts),
-//     so the Worker releases the room. After `onPeerReady` it is a no-op — the
+//     so the relay releases the room. After `onPeerReady` it is a no-op — the
 //     resolved `WebRtcPeer` is owned by the Session by then, NOT this client
 //     (closing it here would kill the live game connection; same contract as
 //     the stub, signalingStub.ts).
-//   - Reads `VITE_SIGNALING_URL` (build environment / `.env.local`). In
-//     development it falls back to a relay on this computer; a build
-//     without it has no online play.
+//   - Knows where the relay is: on the server that the page came from.
 //
-// ── A room does not survive a guest who drops ── `connectAsHost` owns ONE
-// signaling socket for ONE handshake and closes it on any pre-connect failure
-// (peer.ts layering note), which closes the Worker room. So a guest dropping
-// mid-handshake cannot revert the host to `waiting` on the SAME room id; that
-// would need a client that keeps the host WS open. A pre-connect guest drop is
-// surfaced to the host as a recoverable `signaling-failed` ("Connection failed.
-// Try again."): the host cancels and creates a fresh room. The IN-SESSION
-// disconnect (a peer dropping after the game starts) is handled downstream by
-// `WebRtcPeer.onClose` + the connection-lost modal (main.ts), not here.
+// An IN-SESSION disconnect (a peer dropping after the game starts) is handled
+// downstream by `WebRtcPeer.onClose` + the connection-lost modal, not here.
 //
 // This module touches `import.meta.env` + the browser WebRTC/WebSocket globals
 // (through the primitives' defaults), so it is browser-only and lives in `net/`
@@ -52,18 +43,22 @@ import type {
 // Signaling endpoint resolution.
 // -----------------------------------------------------------------------------
 
-/** Where a relay on this computer answers. */
-const DEV_SIGNALING_URL = 'ws://localhost:8787/';
-
-type SignalingEnv = { readonly VITE_SIGNALING_URL?: string; readonly DEV?: boolean };
+/** Where the website's server answers (`server/api/game/`). */
+const RELAY_PATH = '/api/game/ws';
 
 /**
- * The signaling address for this build, or undefined when it has no online play.
- * `env` is `import.meta.env`, which a bare Node import doesn't have.
+ * The address of the relay for the page at `page`. `env` is `import.meta.env`,
+ * which a bare Node import doesn't have. Its `VITE_SIGNALING_URL` is for a game
+ * that isn't served by the website itself.
  */
-export function resolveSignalingUrl(env: SignalingEnv | undefined): string | undefined {
+export function resolveSignalingUrl(
+  env: { readonly VITE_SIGNALING_URL?: string; readonly DEV?: boolean } | undefined,
+  page: string,
+): string {
   if (env?.VITE_SIGNALING_URL) return env.VITE_SIGNALING_URL;
-  return env?.DEV === true ? DEV_SIGNALING_URL : undefined;
+  const url = new URL(RELAY_PATH, page);
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  return url.href;
 }
 
 // -----------------------------------------------------------------------------
@@ -105,7 +100,7 @@ function codeOf(err: unknown): SignalingErrorCode {
 // Real client.
 // -----------------------------------------------------------------------------
 
-export type WorkerSignalingDeps = {
+export type RelaySignalingDeps = {
   /** Override the signaling address. Defaults to `resolveSignalingUrl`. */
   readonly signalingUrl?: string;
   /** Injectable socket opener (tests). Forwarded to the connect primitives. */
@@ -115,20 +110,19 @@ export type WorkerSignalingDeps = {
 };
 
 /**
- * Build the production `SignalingClient` over the real Worker. Inject
+ * Build the production `SignalingClient` over the real relay. Inject
  * `openSocket` / `createConnection` in tests to drive the full
  * create → ICE → channel-open flow against fakes with no real WebRTC stack.
  */
-export function createWorkerSignalingClient(deps: WorkerSignalingDeps = {}): SignalingClient {
-  const signalingUrl = deps.signalingUrl ?? resolveSignalingUrl(import.meta.env);
+export function createRelaySignalingClient(deps: RelaySignalingDeps = {}): SignalingClient {
   const transport = {
-    ...(signalingUrl !== undefined ? { signalingUrl } : {}),
+    signalingUrl: deps.signalingUrl ?? resolveSignalingUrl(import.meta.env, location.href),
     ...(deps.openSocket !== undefined ? { openSocket: deps.openSocket } : {}),
     ...(deps.createConnection !== undefined ? { createConnection: deps.createConnection } : {}),
   };
 
   return {
-    hostRoom(payload: HostBootstrapPayload | null, turnstileToken?: string): HostSession {
+    hostRoom(payload: HostBootstrapPayload | null): HostSession {
       const created = createEmitter<{ roomId: string; selfPeerId: PeerId }>();
       const peerJoined = createEmitter<{ guestPeerId: PeerId }>();
       const peerReady = createEmitter<{ peer: Peer; guestPeerId: PeerId }>();
@@ -149,10 +143,9 @@ export function createWorkerSignalingClient(deps: WorkerSignalingDeps = {}): Sig
 
       if (payload === null) {
         // Defensive: the controller resolves the load-save payload BEFORE
-        // opening the room (signalingController.startHost reads the save and
-        // gates on `openHostRoomIfReady`), so a null payload reaching here is
-        // a caller bug — fail it as a recoverable signaling error rather than
-        // sending a malformed `create`.
+        // opening the room (signalingController.startHost reads the save
+        // first), so a null payload reaching here is a caller bug. Fail it as a
+        // recoverable signaling error rather than sending a malformed `create`.
         queueMicrotask(() => {
           if (!closed) error.emit({ code: 'signaling-failed' });
         });
@@ -160,7 +153,6 @@ export function createWorkerSignalingClient(deps: WorkerSignalingDeps = {}): Sig
         const opts: HostConnectOptions = {
           ...transport,
           signal: abort.signal,
-          ...(turnstileToken !== undefined ? { turnstileToken } : {}),
           era: payload.era,
           hostFactionId: payload.hostFactionId,
           onRoomCreated: ({ roomId, selfPeerId }) => {
@@ -168,6 +160,9 @@ export function createWorkerSignalingClient(deps: WorkerSignalingDeps = {}): Sig
           },
           onGuestJoined: ({ guestPeerId }) => {
             if (!closed) peerJoined.emit({ guestPeerId });
+          },
+          onGuestLeft: () => {
+            if (!closed) peerLeft.emit({ reason: 'peer-disconnected' });
           },
         };
         connectAsHost(opts)
@@ -178,12 +173,7 @@ export function createWorkerSignalingClient(deps: WorkerSignalingDeps = {}): Sig
           .catch((err: unknown) => {
             // A `close()`-driven abort rejects too; swallow it (the host cancelled).
             if (closed) return;
-            // No room-survival across guest churn in v1 (file header): any
-            // pre-connect failure — guest drop included — is a recoverable
-            // `signaling-failed` for the host.
-            error.emit({
-              code: codeOf(err) === 'peer-disconnected' ? 'signaling-failed' : codeOf(err),
-            });
+            error.emit({ code: codeOf(err) });
           });
       }
 
@@ -204,7 +194,7 @@ export function createWorkerSignalingClient(deps: WorkerSignalingDeps = {}): Sig
       };
     },
 
-    joinRoom(roomId: string, turnstileToken?: string): GuestSession {
+    joinRoom(roomId: string): GuestSession {
       const peerJoined = createEmitter<{
         payload: HostBootstrapPayload;
         hostPeerId: PeerId;
@@ -229,7 +219,6 @@ export function createWorkerSignalingClient(deps: WorkerSignalingDeps = {}): Sig
       const opts: GuestConnectOptions = {
         ...transport,
         signal: abort.signal,
-        ...(turnstileToken !== undefined ? { turnstileToken } : {}),
         onBootstrap: ({ payload, hostPeerId, selfPeerId }) => {
           bootstrapped = true;
           if (!closed) peerJoined.emit({ payload, hostPeerId, selfPeerId });

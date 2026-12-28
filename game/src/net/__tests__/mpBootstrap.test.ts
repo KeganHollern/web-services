@@ -53,7 +53,7 @@ const MP_RESULT: LobbyResult = {
   mode: 'mp',
 };
 
-// Worker-assigned peer ids (signaling.md). Chosen so 'guest-…' sorts before
+// relay-assigned peer ids (signaling.md). Chosen so 'guest-…' sorts before
 // 'host-…' — the flatten order is identical on both clients regardless, but
 // distinct prefixes make the sort observable.
 const HOST_ID = 'host-MP01';

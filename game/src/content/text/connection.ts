@@ -9,8 +9,12 @@ export const LINK = {
 /** The player who opens the game waits here. */
 export const HOSTING = {
   title: 'Host Multiplayer',
-  verifying: 'Verifying you’re human…',
-  waiting: 'Send this code to the other player.',
+  opening: 'Opening a room…',
+  waiting: 'Send the link or the code to the other player. The game starts when they join.',
+  copyLink: 'Copy invite link',
+  copyCode: 'Copy room code',
+  copied: 'Copied',
+  copyFailed: 'Copying failed',
   connecting: 'The other player is joining…',
   connected: 'Connected. Starting…',
   failed: 'The connection failed. Try again.',
@@ -24,7 +28,7 @@ export const JOINING = {
   era: 'Game',
   host: 'Host',
   you: 'You',
-  waiting: 'Waiting for the host to start…',
+  connecting: 'Connecting to the host…',
   lostTitle: 'Connection Lost',
 } as const;
 

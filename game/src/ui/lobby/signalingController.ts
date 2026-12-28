@@ -49,10 +49,9 @@ import type { LobbyResult, LobbyStore } from './routes';
 // Pure state machines — Node-testable.
 // -----------------------------------------------------------------------------
 
-// Host `CreateRoomScreen.peerStatus` (lobby.md). `verifying` is the pre-`waiting`
-// SECURITY gate: the host solves Turnstile before the room socket opens (the token
-// rides the CREATE upgrade). It clears to `waiting` on `created`.
-export type HostPeerStatus = 'verifying' | 'waiting' | 'connecting' | 'connected' | 'error';
+// Host `CreateRoomScreen.peerStatus` (lobby.md). `opening` lasts until the relay
+// has made the room: the code for online play is loaded, a save is read.
+export type HostPeerStatus = 'opening' | 'waiting' | 'connecting' | 'connected' | 'error';
 
 export type HostSignalEvent =
   | 'created' // room allocated → waiting
@@ -65,9 +64,7 @@ export type HostSignalEvent =
  * Host peer-status transition. Once `error`, the status is sticky (a terminal
  * failure is dismissed via cancel, not by further events). A guest dropping
  * (`peer-left`) from `connecting` OR `connected` reverts to `waiting` so the
- * room stays open for a new guest. The initial `verifying` (SECURITY gate)
- * clears to `waiting` on `created`, which is exactly the `created` arm below —
- * no special case needed.
+ * room stays open for a new guest.
  */
 export function nextHostPeerStatus(cur: HostPeerStatus, ev: HostSignalEvent): HostPeerStatus {
   if (cur === 'error') return 'error';
@@ -122,7 +119,7 @@ export function nextGuestPhase(cur: GuestPhase, ev: GuestSignalEvent): GuestPhas
  * `LobbyResult`). For `load-save` the era — and therefore the guest faction —
  * is known only after the save loads: this returns `null` and the controller
  * resolves the payload asynchronously (`startHost` reads the save BEFORE the
- * room opens; `openHostRoomIfReady` gates on it).
+ * room opens).
  */
 export function hostPayloadFromResult(result: LobbyResult): HostBootstrapPayload | null {
   if (result.kind === 'new-game') {
@@ -163,20 +160,17 @@ export type LobbySignaling = {
   // Guest action: join a room. Resolves once the host payload lands (the guest
   // has navigated to `JoinConfirmScreen`); rejects with the user-visible
   // string if the connect fails before confirm (so `JoinRoomScreen` shows it).
-  joinGuest(roomId: string, turnstileToken?: string): Promise<void>;
+  joinGuest(roomId: string): Promise<void>;
   // Cancel from `JoinConfirmScreen` (waiting): disconnect + back to guest-join.
   // Also the `JoinRoomScreen` back affordance (back to root). Both are a
   // disconnect-then-pop.
   disconnectGuest(): void;
   // Dismiss the guest error: disconnect + reset to `LobbyRoot`.
   dismissGuestError(): void;
-  // Enter the host `verifying` gate for the captured result (idempotent). Driven
+  // Open a room for the captured result (idempotent). Driven
   // by the route effect on entering `mp/host-wait` when the lobby is rendered;
   // exposed for explicit / headless triggering.
   startHost(result: LobbyResult): void;
-  // Supply the host's Turnstile token (SECURITY) — opens the room socket. Called
-  // by `CreateRoomScreen`'s widget while `verifying`. Idempotent.
-  provideHostToken(turnstileToken?: string): void;
   // Cancel from `CreateRoomScreen`: tear down room + pop.
   cancelHost(): void;
   // Tear down everything (lobby unmount).
@@ -187,9 +181,7 @@ export function createLobbySignaling(deps: LobbySignalingDeps): LobbySignaling {
   const { client, store } = deps;
 
   const [hostRoomId, setHostRoomId] = createSignal('');
-  // Opens in `verifying`: the host must clear Turnstile before the room socket
-  // is opened (SECURITY). `provideHostToken` advances out of it.
-  const [hostStatus, setHostStatus] = createSignal<HostPeerStatus>('verifying');
+  const [hostStatus, setHostStatus] = createSignal<HostPeerStatus>('opening');
   const [hostErrorMessage, setHostErrorMessage] = createSignal<string | null>(null);
 
   const [guestPhase, setGuestPhase] = createSignal<GuestPhase>('input');
@@ -200,15 +192,7 @@ export function createLobbySignaling(deps: LobbySignalingDeps): LobbySignaling {
   let hostSession: HostSession | null = null;
   let hostUnsubs: Array<() => void> = [];
   let hostResult: LobbyResult | null = null;
-  // The resolved host-authoritative payload + Turnstile token. The room
-  // opens only when BOTH exist (`openHostRoomIfReady`): for new-game the
-  // payload is synchronous; for load-save it resolves after the async save
-  // read (the saved era determines the faction pair the `create`
-  // advertises).
-  let hostPayload: HostBootstrapPayload | null = null;
-  let hostToken: string | undefined;
-  let hostTokenProvided = false;
-  // The host's OWN worker-assigned id, learned from `created` (signaling.md).
+  // The host's OWN relay-assigned id, learned from `created` (signaling.md).
   // Threaded into the MP hand-off so the host builds its self-loop peer with
   // the id the guest calls it by.
   let hostSelfPeerId: PeerId | null = null;
@@ -222,9 +206,6 @@ export function createLobbySignaling(deps: LobbySignalingDeps): LobbySignaling {
     hostSession = null;
     hostResult = null;
     hostSelfPeerId = null;
-    hostPayload = null;
-    hostToken = undefined;
-    hostTokenProvided = false;
   };
 
   const teardownGuest = (): void => {
@@ -238,25 +219,20 @@ export function createLobbySignaling(deps: LobbySignalingDeps): LobbySignaling {
 
   const startHost = (result: LobbyResult): void => {
     // Idempotent: the route effect re-fires on every change while parked at
-    // `mp/host-wait`, so a second call while verifying or with a live session
-    // is a no-op (`hostResult` is set the moment we enter `verifying`).
+    // `mp/host-wait`, so a second call while opening or with a live session
+    // is a no-op.
     if (hostSession !== null || hostResult !== null) return;
     hostResult = result;
     setHostRoomId('');
-    // SECURITY gate: park in `verifying` and render the Turnstile widget; the
-    // room socket is NOT opened until `provideHostToken` supplies the token
-    // (which must ride the CREATE upgrade). In dev (no site key) the widget
-    // emits a dummy token immediately, so this is a seamless pass-through.
-    setHostStatus('verifying');
+    setHostStatus('opening');
     setHostErrorMessage(null);
 
     // Resolve the host-authoritative payload. Synchronous for new-game; for
     // load-save the era — and from it the guest faction — lives INSIDE the
-    // save, so it must be read before the `create` message can be built
-    // (the room opens once both the payload and the Turnstile token exist).
+    // save, so it must be read before the `create` message can be built.
     const sync = hostPayloadFromResult(result);
     if (sync !== null) {
-      hostPayload = sync;
+      openHostRoom(sync);
       return;
     }
     if (result.kind !== 'load-save') return; // unreachable; typed exhaustively
@@ -269,9 +245,10 @@ export function createLobbySignaling(deps: LobbySignalingDeps): LobbySignaling {
           setHostErrorMessage(LOAD_ERROR_STRINGS[res.error.kind]);
           return;
         }
+        let payload: HostBootstrapPayload;
         try {
           const era = res.save.payload.era;
-          hostPayload = {
+          payload = {
             era,
             hostFactionId: result.hostFactionId,
             guestFactionId: computeGuestFaction(era, result.hostFactionId),
@@ -283,7 +260,7 @@ export function createLobbySignaling(deps: LobbySignalingDeps): LobbySignaling {
           setHostErrorMessage(`This save can't be hosted: ${String(e)}`);
           return;
         }
-        openHostRoomIfReady();
+        openHostRoom(payload);
       },
       (e: unknown) => {
         if (hostResult !== result || hostSession !== null) return;
@@ -293,22 +270,8 @@ export function createLobbySignaling(deps: LobbySignalingDeps): LobbySignaling {
     );
   };
 
-  // Open the host room once Turnstile has produced a token (or the dev dummy).
-  // Idempotent against a widget that fires twice / a reset re-emit.
-  const provideHostToken = (turnstileToken?: string): void => {
-    if (hostSession !== null || hostResult === null) return;
-    hostToken = turnstileToken;
-    hostTokenProvided = true;
-    openHostRoomIfReady();
-  };
-
-  // The actual room-open, gated on payload + token both being resolved
-  // (either can arrive first: the Turnstile widget races the save read on
-  // the load-save path).
-  const openHostRoomIfReady = (): void => {
-    if (hostSession !== null || hostResult === null) return;
-    if (hostPayload === null || !hostTokenProvided) return;
-    const session = client.hostRoom(hostPayload, hostToken);
+  const openHostRoom = (payload: HostBootstrapPayload): void => {
+    const session = client.hostRoom(payload);
     hostSession = session;
     hostUnsubs = [
       session.onCreated(({ roomId, selfPeerId }) => {
@@ -350,7 +313,7 @@ export function createLobbySignaling(deps: LobbySignalingDeps): LobbySignaling {
     // the mode pick.
     const wasError = hostStatus() === 'error';
     teardownHost();
-    setHostStatus('verifying');
+    setHostStatus('opening');
     setHostErrorMessage(null);
     setHostRoomId('');
     if (wasError) store.reset();
@@ -373,16 +336,16 @@ export function createLobbySignaling(deps: LobbySignalingDeps): LobbySignaling {
     setGuestErrorMessage(null);
   };
 
-  const joinGuest = (roomId: string, turnstileToken?: string): Promise<void> => {
+  const joinGuest = (roomId: string): Promise<void> => {
     teardownGuest();
     resetGuestState();
     setGuestPhase((p) => nextGuestPhase(p, 'join-submitted'));
 
     return new Promise<void>((resolve, reject) => {
-      const session = client.joinRoom(roomId, turnstileToken);
+      const session = client.joinRoom(roomId);
       guestSession = session;
       let settled = false; // before-confirm errors reject; after-confirm set the error state
-      // The guest's OWN worker-assigned id, learned from `peer-joined`
+      // The guest's OWN relay-assigned id, learned from `peer-joined`
       // (PeerJoinedGuestMessage.selfPeerId). Threaded into the MP hand-off so
       // the guest builds its self-loop peer with the id the host calls it by —
       // both clients then hold the identical `{hostPeerId, guestPeerId}` pair.
@@ -430,7 +393,7 @@ export function createLobbySignaling(deps: LobbySignalingDeps): LobbySignaling {
           if (!settled) {
             // Host vanished before the payload landed — fail the join attempt;
             // JoinRoomScreen shows the message and re-enables the input. Tear
-            // the dead session down (the real Worker sends `peer-left` instead
+            // the dead session down (the real relay sends `peer-left` instead
             // of `peer-joined`, so the two are mutually exclusive — closing
             // also suppresses any racing inbound event).
             settled = true;
@@ -488,7 +451,6 @@ export function createLobbySignaling(deps: LobbySignalingDeps): LobbySignaling {
     disconnectGuest,
     dismissGuestError,
     startHost,
-    provideHostToken,
     cancelHost,
     dispose,
   };

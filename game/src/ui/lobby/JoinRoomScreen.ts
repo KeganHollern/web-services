@@ -17,16 +17,18 @@
 // synchronous `onConnect` (void) leaves the screen in `connecting` until the
 // route changes, which is correct — the connect is in flight.
 //
+// A player who comes through an invite link doesn't type anything: the code is
+// already there and the screen connects at once.
+//
 // Why `solid-js/html` (not JSX): see EraPicker.ts header.
 
-import { createSignal, type JSX } from 'solid-js';
+import { createSignal, onMount, type JSX } from 'solid-js';
 import html from 'solid-js/html';
 
 import { audioBus } from '@audio/bus';
 import { JOINING } from '@content/text/connection';
 
 import { cardSize } from './cardSize';
-import { TurnstileWidget } from './TurnstileWidget';
 
 export const JOIN_ROOM_TESTID = 'join-room-screen';
 export const JOIN_ROOM_INPUT_TESTID = 'join-room-input';
@@ -124,35 +126,26 @@ const BACK_STYLE = [
 
 export type JoinRoomScreenProps = {
   // May return a Promise; the screen awaits it and shows the rejection message
-  // in the `error` state (re-enabling the input). `turnstileToken` is the
-  // human-verification token (SECURITY) the controller carries on the JOIN
-  // upgrade.
-  readonly onConnect: (roomId: string, turnstileToken: string) => void | Promise<void>;
+  // in the `error` state (re-enabling the input).
+  readonly onConnect: (roomId: string) => void | Promise<void>;
+  // The code from an invite link. The screen connects with it at once.
+  readonly invitedTo?: string | null;
   // Back to the root menu.
   readonly onBack?: () => void;
 };
 
 export function JoinRoomScreen(props: JoinRoomScreenProps): JSX.Element {
-  const [roomId, setRoomId] = createSignal('');
+  const [roomId, setRoomId] = createSignal(props.invitedTo ?? '');
   const [phase, setPhase] = createSignal<JoinPhase>('idle');
   const [errorMessage, setErrorMessage] = createSignal<string | null>(null);
-  // The Turnstile token (SECURITY) — Connect is gated until it arrives. With no
-  // site key configured the widget emits a dummy token on mount, so dev/CI is
-  // never blocked. `resetTurnstile` refreshes the (single-use) token after a
-  // failed attempt consumed it.
-  const [turnstileToken, setTurnstileToken] = createSignal<string | null>(null);
-  let resetTurnstile: (() => void) | undefined;
 
-  const submittable = (): boolean =>
-    phase() !== 'connecting' && canSubmitRoomId(roomId()) && turnstileToken() !== null;
+  const submittable = (): boolean => phase() !== 'connecting' && canSubmitRoomId(roomId());
 
   const submit = (): void => {
-    const token = turnstileToken();
-    if (!submittable() || token === null) return;
-    audioBus.emit('ui.menuButton', {});
+    if (!submittable()) return;
     setErrorMessage(null);
     setPhase('connecting');
-    const result = props.onConnect(roomId().trim().toUpperCase(), token);
+    const result = props.onConnect(roomId().trim().toUpperCase());
     if (result && typeof (result as Promise<void>).then === 'function') {
       (result as Promise<void>).then(
         () => {
@@ -162,14 +155,16 @@ export function JoinRoomScreen(props: JoinRoomScreenProps): JSX.Element {
         (err: unknown) => {
           setPhase('error');
           setErrorMessage(err instanceof Error ? err.message : String(err));
-          // The token was consumed by the failed connect — get a fresh one so a
-          // retry is not blocked / rejected as a replay.
-          setTurnstileToken(null);
-          resetTurnstile?.();
         },
       );
     }
   };
+  const submitByHand = (): void => {
+    if (submittable()) audioBus.emit('ui.menuButton', {});
+    submit();
+  };
+
+  if (props.invitedTo != null) onMount(submit);
 
   return html`
     <div data-testid=${JOIN_ROOM_TESTID} style=${CARD_STYLE}>
@@ -203,26 +198,15 @@ export function JoinRoomScreen(props: JoinRoomScreenProps): JSX.Element {
           setRoomId((e.currentTarget as HTMLInputElement).value);
         }}
         onKeyDown=${(e: KeyboardEvent): void => {
-          if (e.key === 'Enter') submit();
+          if (e.key === 'Enter') submitByHand();
         }}
       />
-      ${TurnstileWidget({
-        onToken: (token: string): void => {
-          setTurnstileToken(token);
-        },
-        onExpire: (): void => {
-          setTurnstileToken(null);
-        },
-        onControls: ({ reset }): void => {
-          resetTurnstile = reset;
-        },
-      })}
       <button
         type="button"
         data-testid=${JOIN_ROOM_CONNECT_TESTID}
         disabled=${(): boolean => !submittable()}
         style=${(): string => connectStyle(submittable())}
-        onClick=${submit}
+        onClick=${submitByHand}
       >
         ${(): string => (phase() === 'connecting' ? 'Connecting…' : 'Connect')}
       </button>

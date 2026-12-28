@@ -1,6 +1,6 @@
 # Building and hosting
 
-There are two parts. The game is a folder of files that any web server can send. Online play also needs a relay, which isn't in this repository yet.
+There are two parts. The game is a folder of files that any web server can send. Online play also needs [the relay](#the-relay), which is part of the website's server.
 
 ## Building the game
 
@@ -28,12 +28,11 @@ Vite corrects the addresses in `index.html` and of every imported file. It can't
 
 ### Settings
 
-They are read while building and end up in the public files, so none of them may be a secret. `.env.example` has a template for the first two; copy it to `.env.local`.
+They are read while building and end up in the public files, so none of them may be a secret. `.env.example` has a template for the first one; copy it to `.env.local`.
 
 | Variable | What it does | Without it |
 | --- | --- | --- |
-| `VITE_SIGNALING_URL` | Address of the relay. Must begin with `wss://` if the game is on an `https://` page | No online play |
-| `VITE_TURNSTILE_SITE_KEY` | Public key of the check for bots | The check is skipped |
+| `VITE_SIGNALING_URL` | Address of the relay. Must begin with `wss://` if the game is on an `https://` page | `/api/game/ws` on the server that sent the page |
 | `BUILD_ID` | Name of this version | The commit from Git, or `unknown` |
 
 On lystic.dev the `Dockerfile` of this repository builds the game. It makes `BUILD_ID` from the files in this folder, so the version only changes when the game does.
@@ -71,7 +70,7 @@ On lystic.dev `server/game/` does the first three.
 - **Let browsers keep the files in `assets/`.** Their names change with their content, so a year is fine. Everything else keeps its name: `index.html` and `version.json` have to be checked every time, and the battle pictures, `draco/`, the font and the icons at least now and then.
 - **Keep the old `assets/` for a while after an update.** Code, music and pictures load late, so a game that is still open can ask for old files. If its code is gone, the menu offers to reload the page. During a game it says to save first.
 
-The game needs no special headers. If the website sets a content security policy, the game needs `'unsafe-eval'` (its panels are built from text), inline styles, workers from `blob:`, and the addresses of the relay and of `challenges.cloudflare.com`.
+The game needs no special headers. If the website sets a content security policy, the game needs `'unsafe-eval'` (its panels are built from text), inline styles, workers from `blob:`, and the address of the relay.
 
 `public/` is copied as it is.
 
@@ -89,15 +88,25 @@ No cookies. The website and the game share this storage if they have the same do
 
 ## The relay
 
-What it does is in [signaling.md](./signaling.md). Online play needs:
+What it does is in [signaling.md](./signaling.md), and its limits are in [its README](../../server/api/game/README.md). It needs:
 
 | What | Why |
 | --- | --- |
-| A server that keeps WebSockets open, with TLS | The page can only open `wss://` |
-| One place that handles all messages of a room | Two players must end up in the same room |
-| A limit on connections for each network address | Otherwise somebody can fill it with rooms or guess codes |
-| Access to a TURN server | Some players can't connect directly. Without it, only they are left out |
-| A check for bots, if the relay is public | |
+| TLS, and proxies that let WebSockets through | A page with `https://` can only open `wss://` |
+| One copy of the server | The rooms are in memory, and both players must end up in the same one |
+| Proxies that add to `X-Forwarded-For` | The limits are for each address. Without it everybody shares one |
+| A TURN server, which is still missing | Some players can't connect directly. Without it, only they are left out |
+
+### On your own computer
+
+Start the server, then the game:
+
+```sh
+cd server && PORT=8080 go run .
+cd game && pnpm dev
+```
+
+`pnpm dev` passes `/api` on to `http://localhost:8080`; `API_TARGET` changes that. Two windows of the same browser are enough for a game against yourself. Keep both visible: browsers slow down hidden ones.
 
 ## Checks
 

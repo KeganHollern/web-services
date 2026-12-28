@@ -1,13 +1,11 @@
 // WebRTC connection establishment — `connectAsHost` / `connectAsGuest` negotiate
-// a peer connection through the signaling Worker and resolve to a `WebRtcPeer`
+// a peer connection through the relay and resolve to a `WebRtcPeer`
 // (webrtcPeer.ts) the moment the ordered+ reliable `RTCDataChannel` opens. The
 // resolved peer satisfies the sessions.md `Peer` interface, so the Scheduler and
 // Session treat it like any other peer.
 //
-// ── Signature note ── A host CANNOT know its room id up front: per signaling.md
-// / the Worker's routing, a host opens a WS with NO
-// `?room=` param, which is what TELLS the Worker to CREATE a room and ALLOCATE
-// the id. The id only exists once the Worker replies `created`. So
+// ── Signature note ── A host CANNOT know its room id up front: the relay makes
+// it, and it only exists once the relay replies `created` (signaling.md). So
 // `connectAsHost` takes the host-authoritative `{ era, hostFactionId }` (what
 // `create` actually carries, signaling.md) and surfaces the allocated id via the
 // `onRoomCreated` callback the instant it arrives — which is also exactly when
@@ -18,12 +16,14 @@
 // `JoinConfirmScreen` from it before SDP, then seeds `bootstrapSession` from it
 // once the peer is ready (signaling.md, lobby.md).
 //
-// ── Layering note ──
-// These are single-attempt negotiation primitives: each owns one signaling
-// socket for the lifetime of one handshake and closes it once the data channel
-// is open. A room does not survive a guest who drops before that
-// (realSignalingClient.ts). A guest-left or `error` before the channel opens
-// rejects the returned promise with a typed `SignalingError`.
+// ── The relay's socket ──
+// Each of them owns one socket to the relay until the data channel is open.
+//   - The guest closes it at once. The host waits until the guest is gone from
+//     the relay: its channel opens a little earlier, and if it left first, the
+//     relay would tell a guest who is about to connect that the host is gone.
+//   - A guest who drops before the channel opens leaves the room open. The host
+//     starts over with a new connection when the next one joins.
+//   - Any other failure rejects the returned promise with a `SignalingError`.
 //
 // Transports are injected (`openSocket`, `createConnection`) so the whole
 // create → ICE → answer → channel-open flow is exercised in plain Node against
@@ -42,6 +42,7 @@ import {
   isGuestPeerJoined,
   newEnvelopeId,
   type ClientMessage,
+  type IceServer,
   type ServerMessage,
   type SignalPayload,
 } from './wireProtocol';
@@ -61,6 +62,10 @@ const DATA_CHANNEL_LABEL = 'lockstep';
 // both ends pin the same value by construction.
 const UNRELIABLE_CHANNEL_LABEL = 'lockstep-lossy';
 const UNRELIABLE_CHANNEL_ID = 42;
+
+// How long two players may take to connect. A browser that finds no way at all
+// never reports a failure, and both would wait forever.
+const CONNECT_TIMEOUT_MS = 30_000;
 
 function createUnreliableChannel(connection: RTCPeerConnection): RTCDataChannel {
   return connection.createDataChannel(UNRELIABLE_CHANNEL_LABEL, {
@@ -93,7 +98,7 @@ export class SignalingError extends Error {
 
 // The minimal signaling-socket shape the connect flow drives. The default
 // (`defaultOpenSocket`) adapts a browser `WebSocket`; tests provide a fake wired
-// to a mock Worker. Single-handler setters are sufficient — each connect owns
+// to a mock relay. Single-handler setters are sufficient — each connect owns
 // its socket exclusively for one handshake.
 export interface SignalingSocket {
   /** Send a JSON-encoded client message (signaling.md). */
@@ -110,9 +115,8 @@ export type OpenSocket = (url: string) => SignalingSocket;
 export type CreateConnection = (config: RTCConfiguration) => RTCPeerConnection;
 
 export interface SignalingTransportOptions {
-  /** Where the signaling Worker answers (signaling.md). Without it the
-   *  connect rejects with `SignalingError('online-unavailable')`. */
-  readonly signalingUrl?: string;
+  /** Where the relay answers (signaling.md). */
+  readonly signalingUrl: string;
   /** Open a signaling WebSocket. Default: wraps the global `WebSocket`. */
   readonly openSocket?: OpenSocket;
   /** Construct an `RTCPeerConnection`. Default: `new RTCPeerConnection(config)`. */
@@ -120,15 +124,9 @@ export interface SignalingTransportOptions {
   /** Abort an in-flight handshake (lobby cancel / back-out). Aborting BEFORE the
    *  data channel opens closes the signaling socket + any nascent connection and
    *  rejects the returned promise with `SignalingError('signaling-failed')`, so
-   *  the Worker releases the room. Aborting after the channel is open is a no-op
+   *  the relay releases the room. Aborting after the channel is open is a no-op
    *  — the resolved `Peer` is owned by the Session by then. */
   readonly signal?: AbortSignal;
-  /** Cloudflare Turnstile token (SECURITY: human-verification gate). Carried as
-   *  the `?ts=` query param on the WS upgrade — a browser cannot set headers on
-   *  a WebSocket upgrade — and verified by the Worker before it touches a room.
-   *  Optional: omitted in tests / when no widget is configured (the Worker skips
-   *  verification when its secret is absent). */
-  readonly turnstileToken?: string;
 }
 
 export interface HostConnectOptions extends SignalingTransportOptions {
@@ -138,12 +136,15 @@ export interface HostConnectOptions extends SignalingTransportOptions {
   readonly hostFactionId: FactionId;
   /** Optional display name carried on `create` (signaling.md). */
   readonly hostNickname?: string;
-  /** Fires when the Worker allocates the room id (`created`, signaling.md).
+  /** Fires when the relay allocates the room id (`created`, signaling.md).
    *  The lobby renders the id and sits in `peerStatus: 'waiting'`. */
   readonly onRoomCreated?: (e: { readonly roomId: string; readonly selfPeerId: PeerId }) => void;
   /** Fires when a guest joins (`peer-joined` to host, signaling.md);
    *  the host's `peerStatus` flips `waiting → connecting`. */
   readonly onGuestJoined?: (e: { readonly guestPeerId: PeerId }) => void;
+  /** Fires when that guest is gone again before the channel opened. The room
+   *  stays open; the host's `peerStatus` goes back to `waiting`. */
+  readonly onGuestLeft?: () => void;
 }
 
 export interface GuestConnectOptions extends SignalingTransportOptions {
@@ -156,7 +157,7 @@ export interface GuestConnectOptions extends SignalingTransportOptions {
   readonly onBootstrap?: (e: {
     readonly payload: HostBootstrapPayload;
     readonly hostPeerId: PeerId;
-    /** The guest's OWN worker-assigned id (PeerJoinedGuestMessage.selfPeerId).
+    /** The guest's OWN relay-assigned id (PeerJoinedGuestMessage.selfPeerId).
      *  The guest names its self-loop peer with this so both clients agree on
      *  the `{hostPeerId, guestPeerId}` pair the lockstep Scheduler sorts by. */
     readonly selfPeerId: PeerId;
@@ -168,22 +169,20 @@ export interface GuestConnectOptions extends SignalingTransportOptions {
 // -----------------------------------------------------------------------------
 
 /**
- * Create a room as host and negotiate a peer connection to the first guest that
- * joins. Resolves to the connected `WebRtcPeer` (id = the guest's peerId) when
- * the data channel opens; rejects with a `SignalingError` on any pre-connect
- * failure (Worker error, socket close, ICE failure, guest left).
+ * Create a room as host and negotiate a peer connection to the first guest who
+ * stays. Resolves to the connected `WebRtcPeer` (id = the guest's peerId) when
+ * the data channel opens; rejects with a `SignalingError` on any other
+ * pre-connect failure (relay error, socket close, ICE failure).
  */
 export function connectAsHost(opts: HostConnectOptions): Promise<Peer> {
-  if (opts.signalingUrl === undefined) return onlineUnavailable();
-  // No `?room=` ⇒ CREATE; `?ts=` carries the Turnstile token (SECURITY).
-  const url = appendTurnstile(opts.signalingUrl, opts.turnstileToken);
   const openSocket = opts.openSocket ?? defaultOpenSocket;
   const createConnection = opts.createConnection ?? defaultCreateConnection;
 
   return new Promise<Peer>((resolve, reject) => {
-    const socket = openSocket(url); // no `?room=` ⇒ CREATE (signaling.md)
+    const socket = openSocket(opts.signalingUrl);
     const ctx = createScaffold(socket, resolve, reject);
     wireAbort(opts.signal, ctx);
+    let iceServers: readonly IceServer[] = [];
     let negotiation: Negotiation | null = null;
 
     socket.onOpen(() => {
@@ -219,48 +218,62 @@ export function connectAsHost(opts: HostConnectOptions): Promise<Peer> {
 
     async function handleHostMessage(msg: ServerMessage): Promise<void> {
       switch (msg.t) {
-        case 'created': {
+        case 'created':
+          iceServers = msg.iceServers;
           opts.onRoomCreated?.({ roomId: msg.roomId, selfPeerId: msg.peerId });
-          const connection = createConnection({ iceServers: msg.iceServers.slice() });
-          ctx.setConnection(connection);
+          return;
+        case 'peer-joined': {
+          // Host variant: just the guest's id.
+          const connection = createConnection({ iceServers: iceServers.slice() });
+          ctx.setConnection(connection, msg.peerId);
           // Host is the offerer: create the ordered+reliable channel up front
           // so it is described in the offer. `ordered: true` is the default but
           // pinned for intent — lockstep needs in-order delivery.
           const channel = connection.createDataChannel(DATA_CHANNEL_LABEL, { ordered: true });
           ctx.setUnreliableChannel(createUnreliableChannel(connection));
+          // The socket stays open until the guest is gone from the relay (file header).
           channel.onopen = (): void => ctx.finish(channel);
           negotiation = createNegotiation(connection, ctx);
-          return;
-        }
-        case 'peer-joined': {
-          // Host variant: just the guest's id. Setting it flushes any ICE
-          // candidates queued before the destination was known.
-          ctx.setRemotePeerId(msg.peerId);
           opts.onGuestJoined?.({ guestPeerId: msg.peerId });
-          const connection = ctx.connection;
-          if (connection === null) return;
           try {
             const offer = await connection.createOffer();
             await connection.setLocalDescription(offer);
+            if (ctx.connection !== connection) return; // that guest has left
             ctx.relaySignal({ kind: 'offer', description: offer });
           } catch (e) {
+            if (ctx.connection !== connection) return;
             ctx.failIfPending('signaling-failed', `offer failed: ${String(e)}`);
           }
           return;
         }
         case 'signal': {
-          if (ctx.isDuplicate(msg.msgId)) return; // hibernation dedup (signaling.md)
+          if (ctx.isDuplicate(msg.msgId)) return; // signaling.md
           if (negotiation === null) return;
+          const connection = ctx.connection;
           if (msg.payload.kind === 'answer') {
-            await negotiation.applyRemoteDescription(msg.payload.description);
+            try {
+              await negotiation.applyRemoteDescription(msg.payload.description);
+            } catch (e) {
+              if (ctx.connection !== connection) return; // that guest has left
+              ctx.failIfPending('signaling-failed', `answer refused: ${String(e)}`);
+            }
           } else if (msg.payload.kind === 'ice') {
             await negotiation.addRemoteIce(msg.payload.candidate);
+          } else if (msg.payload.kind === 'failed') {
+            ctx.failIfPending('no-direct-connection', 'the guest could not connect');
           }
           // An `offer` to a host is a protocol error — ignore.
           return;
         }
         case 'peer-left':
-          ctx.failIfPending('peer-disconnected', 'guest left before connect');
+          if (ctx.settled) {
+            // The guest is connected too, so nobody needs the relay any longer.
+            socket.close();
+            return;
+          }
+          negotiation = null;
+          ctx.dropConnection();
+          opts.onGuestLeft?.();
           return;
         case 'error':
           ctx.failIfPending(msg.code, `signaling error: ${msg.code}`);
@@ -276,18 +289,21 @@ export function connectAsHost(opts: HostConnectOptions): Promise<Peer> {
  * channel opens; rejects with a `SignalingError` (e.g. `room-not-found`) on any
  * pre-connect failure.
  */
-export function connectAsGuest(roomId: string, opts: GuestConnectOptions = {}): Promise<Peer> {
-  if (opts.signalingUrl === undefined) return onlineUnavailable();
-  // `?room=<id>` ⇒ JOIN (signaling.md); `?ts=` carries the Turnstile token.
-  const url = appendTurnstile(appendRoom(opts.signalingUrl, roomId), opts.turnstileToken);
+export function connectAsGuest(roomId: string, opts: GuestConnectOptions): Promise<Peer> {
   const openSocket = opts.openSocket ?? defaultOpenSocket;
   const createConnection = opts.createConnection ?? defaultCreateConnection;
 
   return new Promise<Peer>((resolve, reject) => {
-    const socket = openSocket(url);
+    const socket = openSocket(opts.signalingUrl);
     const ctx = createScaffold(socket, resolve, reject);
     wireAbort(opts.signal, ctx);
     let negotiation: Negotiation | null = null;
+    const finish = (channel: RTCDataChannel): void => {
+      ctx.finish(channel);
+      // The relay is no longer needed (signaling.md). Closing its socket does
+      // NOT tear down the P2P connection.
+      socket.close();
+    };
 
     socket.onOpen(() => {
       ctx.send(
@@ -319,7 +335,6 @@ export function connectAsGuest(roomId: string, opts: GuestConnectOptions = {}): 
           // The guest only ever receives the guest variant (era + faction +
           // ICE). The host variant arriving here is a routing bug — ignore.
           if (!isGuestPeerJoined(msg)) return;
-          ctx.setRemotePeerId(msg.peerId); // the host's id
           opts.onBootstrap?.({
             payload: {
               era: msg.era,
@@ -330,17 +345,17 @@ export function connectAsGuest(roomId: string, opts: GuestConnectOptions = {}): 
             selfPeerId: msg.selfPeerId,
           });
           const connection = createConnection({ iceServers: msg.iceServers.slice() });
-          ctx.setConnection(connection);
+          ctx.setConnection(connection, msg.peerId);
           ctx.setUnreliableChannel(createUnreliableChannel(connection));
           // Guest is the answerer: the channel arrives via `ondatachannel`
           // after the offer's remote description is applied.
           connection.ondatachannel = (ev: RTCDataChannelEvent): void => {
             const channel = ev.channel;
             if (channel.readyState === 'open') {
-              ctx.finish(channel);
+              finish(channel);
               return;
             }
-            channel.onopen = (): void => ctx.finish(channel);
+            channel.onopen = (): void => finish(channel);
           };
           negotiation = createNegotiation(connection, ctx);
           return;
@@ -361,6 +376,8 @@ export function connectAsGuest(roomId: string, opts: GuestConnectOptions = {}): 
             }
           } else if (msg.payload.kind === 'ice') {
             await negotiation.addRemoteIce(msg.payload.candidate);
+          } else if (msg.payload.kind === 'failed') {
+            ctx.failIfPending('no-direct-connection', 'the host could not connect');
           }
           // An `answer` to a guest is a protocol error — ignore.
           return;
@@ -380,15 +397,18 @@ export function connectAsGuest(roomId: string, opts: GuestConnectOptions = {}): 
 }
 
 // -----------------------------------------------------------------------------
-// Shared connect scaffold — socket send, signal relay (+ outbound ICE buffer),
+// Shared connect scaffold — socket send, signal relay,
 // dedup, single-settle resolve/reject, transport teardown.
 // -----------------------------------------------------------------------------
 
 interface ConnectScaffold {
   readonly connection: RTCPeerConnection | null;
-  setConnection(c: RTCPeerConnection): void;
+  /** The promise is resolved or rejected. */
+  readonly settled: boolean;
+  setConnection(c: RTCPeerConnection, remote: PeerId): void;
+  /** Close the connection to a guest who has left, without giving up. */
+  dropConnection(): void;
   setUnreliableChannel(ch: RTCDataChannel): void;
-  setRemotePeerId(id: PeerId): void;
   send(msg: ClientMessage): void;
   relaySignal(payload: SignalPayload): void;
   isDuplicate(msgId: string): boolean;
@@ -421,7 +441,6 @@ function createScaffold(
   let connection: RTCPeerConnection | null = null;
   let unreliableChannel: RTCDataChannel | null = null;
   let remotePeerId: PeerId | null = null;
-  const pendingOutbound: SignalPayload[] = [];
   const seen = new Set<string>();
 
   const send = (msg: ClientMessage): void => {
@@ -433,12 +452,7 @@ function createScaffold(
   };
 
   const relaySignal = (payload: SignalPayload): void => {
-    if (remotePeerId === null) {
-      // ICE can trickle before we know the destination peer (host, pre
-      // peer-joined). Buffer and flush on `setRemotePeerId`.
-      pendingOutbound.push(payload);
-      return;
-    }
+    if (remotePeerId === null) return; // the other player has left
     send({
       v: PROTOCOL_VERSION,
       t: 'signal',
@@ -453,16 +467,25 @@ function createScaffold(
     get connection(): RTCPeerConnection | null {
       return connection;
     },
-    setConnection(c: RTCPeerConnection): void {
+    get settled(): boolean {
+      return settled;
+    },
+    setConnection(c: RTCPeerConnection, remote: PeerId): void {
       connection = c;
+      remotePeerId = remote;
+    },
+    dropConnection(): void {
+      const dropped = connection;
+      connection = null;
+      unreliableChannel = null;
+      remotePeerId = null;
+      if (dropped === null) return;
+      dropped.onicecandidate = null;
+      dropped.onconnectionstatechange = null;
+      dropped.close();
     },
     setUnreliableChannel(ch: RTCDataChannel): void {
       unreliableChannel = ch;
-    },
-    setRemotePeerId(id: PeerId): void {
-      remotePeerId = id;
-      const queued = pendingOutbound.splice(0);
-      for (const p of queued) relaySignal(p);
     },
     send,
     relaySignal,
@@ -499,9 +522,6 @@ function createScaffold(
         // until it opens — webrtcPeer.ts).
         unreliableChannel: unreliableChannel ?? undefined,
       });
-      // The WS is no longer needed once the channel is open (signaling.md);
-      // closing it does NOT tear down the P2P connection.
-      socket.close();
       resolve(peer);
     },
   };
@@ -536,10 +556,15 @@ function createNegotiation(connection: RTCPeerConnection, ctx: ConnectScaffold):
     ctx.relaySignal({ kind: 'ice', candidate: init });
   };
 
+  const giveUp = (why: string): void => {
+    if (ctx.settled || ctx.connection !== connection) return; // connected, or that guest has left
+    // Tell the other player why, or they would only hear that this one has left.
+    ctx.relaySignal({ kind: 'failed' });
+    ctx.failIfPending('no-direct-connection', why);
+  };
+  setTimeout(() => giveUp('no connection in time'), CONNECT_TIMEOUT_MS);
   connection.onconnectionstatechange = (): void => {
-    if (connection.connectionState === 'failed') {
-      ctx.failIfPending('signaling-failed', 'ICE connection failed during negotiation');
-    }
+    if (connection.connectionState === 'failed') giveUp('ICE connection failed during negotiation');
   };
 
   return {
@@ -573,10 +598,6 @@ function createNegotiation(connection: RTCPeerConnection, ctx: ConnectScaffold):
 // Helpers
 // -----------------------------------------------------------------------------
 
-function onlineUnavailable(): Promise<never> {
-  return Promise.reject(new SignalingError('online-unavailable', 'no signaling address set'));
-}
-
 function parseServerMessage(raw: string): ServerMessage | null {
   try {
     const msg = JSON.parse(raw) as ServerMessage;
@@ -587,21 +608,6 @@ function parseServerMessage(raw: string): ServerMessage | null {
   } catch {
     return null;
   }
-}
-
-function appendRoom(baseUrl: string, roomId: string): string {
-  const u = new URL(baseUrl);
-  u.searchParams.set('room', roomId);
-  return u.toString();
-}
-
-// Append the Turnstile token as `?ts=` (SECURITY). A no-op when the token is
-// absent (tests / no configured widget), leaving the URL untouched.
-function appendTurnstile(baseUrl: string, token: string | undefined): string {
-  if (token === undefined || token === '') return baseUrl;
-  const u = new URL(baseUrl);
-  u.searchParams.set('ts', token);
-  return u.toString();
 }
 
 // -----------------------------------------------------------------------------
@@ -619,7 +625,7 @@ function defaultOpenSocket(url: string): SignalingSocket {
 
   ws.addEventListener('open', () => handlers.open?.());
   ws.addEventListener('message', (ev: MessageEvent) => {
-    // The Worker speaks JSON strings only (signaling.md). A non-string
+    // The relay speaks JSON strings only (signaling.md). A non-string
     // frame is not a protocol message; ignore it.
     if (typeof ev.data === 'string') handlers.message?.(ev.data);
   });

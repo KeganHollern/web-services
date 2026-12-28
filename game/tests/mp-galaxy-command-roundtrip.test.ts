@@ -77,7 +77,7 @@ import { createWebRtcPeer } from '@net/webrtcPeer';
 // Constants — peer ids + the host-authoritative MP lobby result.
 // -----------------------------------------------------------------------------
 
-// Worker-assigned peer ids (signaling.md). 'guest-…' sorts BEFORE 'host-…' in
+// relay-assigned peer ids (signaling.md). 'guest-…' sorts BEFORE 'host-…' in
 // the Scheduler's `(peerId asc, …)` flatten order — load-bearing for the race
 // test below, which asserts the lower-peer-id command is the documented winner.
 const HOST_ID = 'host-MP01';

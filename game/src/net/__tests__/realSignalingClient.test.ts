@@ -1,6 +1,6 @@
 // @vitest-environment node
 //
-// The real Worker-backed `SignalingClient` (realSignalingClient.ts). It is a
+// The real relay-backed `SignalingClient` (realSignalingClient.ts). It is a
 // thin projection over `connectAsHost` / `connectAsGuest` (exhaustively covered
 // in peer.test.ts), so this suite focuses on what the projection ADDS:
 //   - the four lobby-facing moments fire with the right ids (host:
@@ -9,16 +9,16 @@
 //   - `close()` before peer-ready ABORTS the handshake (the lobby cancel path)
 //     and surfaces nothing afterwards;
 //   - a join error maps to `onError` (pre-confirm) so the lobby can reject;
-//   - a build without a signaling address reports `online-unavailable`.
+//   - the relay is on the server that the page came from.
 //
 // Transports are injected (no real WebRTC/WS), reusing a trimmed copy of
-// peer.test.ts's mocked Worker + fake RTC stack.
+// peer.test.ts's mocked relay + fake RTC stack.
 
 import { describe, expect, test, vi } from 'vitest';
 
 import type { Peer } from '@session/peer';
 
-import { createWorkerSignalingClient, resolveSignalingUrl } from '../realSignalingClient';
+import { createRelaySignalingClient, resolveSignalingUrl } from '../realSignalingClient';
 import type { SignalingSocket } from '../peer';
 import { PROTOCOL_VERSION } from '../wireProtocol';
 
@@ -76,12 +76,12 @@ class FakeConnection {
   ondatachannel: ((ev: { channel: FakeChannel }) => void) | null = null;
   onconnectionstatechange: (() => void) | null = null;
   channel: FakeChannel | null = null;
-  private readonly role: 'a' | 'b';
+  // 'a' is the host. It makes the reliable channel, and before the lossy one.
+  private role: 'a' | 'b' = 'b';
   private readonly link: FakeLink;
   private localSet = false;
   private remoteSet = false;
-  constructor(role: 'a' | 'b', link: FakeLink) {
-    this.role = role;
+  constructor(link: FakeLink) {
     this.link = link;
   }
   createDataChannel(_label?: string, init?: RTCDataChannelInit): FakeChannel {
@@ -90,8 +90,11 @@ class FakeConnection {
       // The lossy redundancy lane both sides pre-create (peer.ts). This
       // suite only exercises the signaling projection, so the lane is inert
       // here — it just must not clobber the reliable channel's link slot.
+      if (this.role === 'b') this.link.b = this;
       return ch;
     }
+    this.role = 'a';
+    this.link.a = this;
     this.channel = ch;
     this.link.aChannel = ch;
     return ch;
@@ -134,19 +137,11 @@ class FakeConnection {
 
 function makeRtcFactory() {
   const link = new FakeLink();
-  let n = 0;
-  const create = (): RTCPeerConnection => {
-    const role: 'a' | 'b' = n === 0 ? 'a' : 'b';
-    n++;
-    const conn = new FakeConnection(role, link);
-    if (role === 'a') link.a = conn;
-    else link.b = conn;
-    return conn as unknown as RTCPeerConnection;
-  };
+  const create = (): RTCPeerConnection => new FakeConnection(link) as unknown as RTCPeerConnection;
   return { create };
 }
 
-// --- Mocked signaling Worker -------------------------------------------------
+// --- Mocked relay -------------------------------------------------
 
 interface Handlers {
   open?: () => void;
@@ -193,7 +188,7 @@ class FakeSocket implements SignalingSocket {
   }
 }
 
-class FakeWorker {
+class FakeRelay {
   hostSocket: FakeSocket | null = null;
   guestSocket: FakeSocket | null = null;
   readonly roomId = 'ROOM01';
@@ -213,11 +208,8 @@ class FakeWorker {
   ) {
     this.opts = opts;
   }
-  open = (url: string): SignalingSocket => {
-    const isGuest = url.includes('room=');
+  open = (): SignalingSocket => {
     const socket = new FakeSocket((data) => this.route(socket, data));
-    if (isGuest) this.guestSocket = socket;
-    else this.hostSocket = socket;
     queueMicrotask(() => {
       if (!socket.closed) socket.fireOpen();
     });
@@ -227,21 +219,20 @@ class FakeWorker {
     const msg = JSON.parse(raw) as Record<string, unknown>;
     switch (msg.t) {
       case 'create':
+        this.hostSocket = from;
         from.deliver({
           t: 'created',
           roomId: this.roomId,
           peerId: this.hostPeerId,
           iceServers: [],
         });
-        // Guest joined then dropped before the channel opened — connectAsHost
-        // rejects peer-disconnected (peer.ts); the real client maps it to a
-        // recoverable signaling-failed for the host (v1 deviation, no room
-        // survival).
+        // A guest joined, then dropped before the channel opened.
         if (this.opts.guestLeftAfterCreate) {
           from.deliver({ t: 'peer-left', peerId: this.guestPeerId, reason: 'peer-disconnected' });
         }
         return;
       case 'join':
+        this.guestSocket = from;
         if (this.opts.errorOnJoin) {
           from.deliver({ t: 'error', code: this.opts.errorOnJoin, msgId: msg.id });
           return;
@@ -286,50 +277,33 @@ const PAYLOAD = {
   guestFactionId: 'marshalate',
 };
 
-describe('where the signaling Worker answers', () => {
-  test('is the setting, or this computer in development, or nowhere', () => {
+describe('where the relay answers', () => {
+  test('is the server of the page, unless the build says otherwise', () => {
+    const page = 'https://lystic.dev/armistice/?stats=1#x';
+    expect(resolveSignalingUrl(undefined, page)).toBe('wss://lystic.dev/api/game/ws');
+    expect(resolveSignalingUrl({ VITE_SIGNALING_URL: '' }, page)).toBe(
+      'wss://lystic.dev/api/game/ws',
+    );
+    expect(resolveSignalingUrl({}, 'http://localhost:5173/')).toBe(
+      'ws://localhost:5173/api/game/ws',
+    );
     const VITE_SIGNALING_URL = 'wss://signaling.test/';
-    expect(resolveSignalingUrl({ VITE_SIGNALING_URL, DEV: true })).toBe(VITE_SIGNALING_URL);
-    expect(resolveSignalingUrl({ VITE_SIGNALING_URL, DEV: false })).toBe(VITE_SIGNALING_URL);
-    expect(resolveSignalingUrl({ VITE_SIGNALING_URL: '', DEV: true })).toBe('ws://localhost:8787/');
-    expect(resolveSignalingUrl({ DEV: true })).toBe('ws://localhost:8787/');
-    expect(resolveSignalingUrl({ VITE_SIGNALING_URL: '', DEV: false })).toBeUndefined();
-    expect(resolveSignalingUrl({ DEV: false })).toBeUndefined();
-    expect(resolveSignalingUrl(undefined)).toBeUndefined();
-  });
-
-  test('nowhere: hosting and joining report online-unavailable and open no socket', async () => {
-    vi.stubEnv('DEV', false);
-    vi.stubEnv('VITE_SIGNALING_URL', '');
-    try {
-      const openSocket = vi.fn();
-      const client = createWorkerSignalingClient({ openSocket });
-      const onHostError = vi.fn();
-      const onGuestError = vi.fn();
-      client.hostRoom(PAYLOAD).onError(onHostError);
-      client.joinRoom('ABC123').onError(onGuestError);
-      await flush();
-      expect(onHostError).toHaveBeenCalledWith({ code: 'online-unavailable' });
-      expect(onGuestError).toHaveBeenCalledWith({ code: 'online-unavailable' });
-      expect(openSocket).not.toHaveBeenCalled();
-    } finally {
-      vi.unstubAllEnvs();
-    }
+    expect(resolveSignalingUrl({ VITE_SIGNALING_URL }, page)).toBe(VITE_SIGNALING_URL);
   });
 });
 
-describe('createWorkerSignalingClient — host + guest projection', () => {
+describe('createRelaySignalingClient — host + guest projection', () => {
   test('drives both sides to peer-ready with the correct ids', async () => {
-    const worker = new FakeWorker();
+    const relay = new FakeRelay();
     const rtc = makeRtcFactory();
-    const client = createWorkerSignalingClient({
+    const client = createRelaySignalingClient({
       signalingUrl: 'wss://signaling.test/',
-      openSocket: worker.open,
+      openSocket: relay.open,
       createConnection: rtc.create,
     });
 
     const host = client.hostRoom(PAYLOAD);
-    const guest = client.joinRoom(worker.roomId);
+    const guest = client.joinRoom(relay.roomId);
 
     const hostCreated = vi.fn();
     const hostJoined = vi.fn();
@@ -351,27 +325,27 @@ describe('createWorkerSignalingClient — host + guest projection', () => {
 
     // Host: created (own id) → peer-joined (guest id) → peer-ready (peer = guest).
     expect(hostCreated).toHaveBeenCalledWith({
-      roomId: worker.roomId,
-      selfPeerId: worker.hostPeerId,
+      roomId: relay.roomId,
+      selfPeerId: relay.hostPeerId,
     });
-    expect(hostJoined).toHaveBeenCalledWith({ guestPeerId: worker.guestPeerId });
+    expect(hostJoined).toHaveBeenCalledWith({ guestPeerId: relay.guestPeerId });
     expect(hostPeer).not.toBeNull();
-    expect(hostPeer!.id).toBe(worker.guestPeerId);
+    expect(hostPeer!.id).toBe(relay.guestPeerId);
 
     // Guest: peer-joined carries payload + host id + the guest's OWN id.
     expect(guestJoined).toHaveBeenCalledWith({
       payload: PAYLOAD,
-      hostPeerId: worker.hostPeerId,
-      selfPeerId: worker.guestPeerId,
+      hostPeerId: relay.hostPeerId,
+      selfPeerId: relay.guestPeerId,
     });
     expect(guestPeer).not.toBeNull();
-    expect(guestPeer!.id).toBe(worker.hostPeerId);
+    expect(guestPeer!.id).toBe(relay.hostPeerId);
   });
 
   test('hostRoom(null) surfaces signaling-failed (load-save MP is out of scope)', async () => {
-    const client = createWorkerSignalingClient({
+    const client = createRelaySignalingClient({
       signalingUrl: 'wss://x/',
-      openSocket: new FakeWorker().open,
+      openSocket: new FakeRelay().open,
     });
     const host = client.hostRoom(null);
     const onError = vi.fn();
@@ -407,7 +381,7 @@ describe('createWorkerSignalingClient — host + guest projection', () => {
         },
       };
     };
-    const client = createWorkerSignalingClient({ signalingUrl: 'wss://x/', openSocket });
+    const client = createRelaySignalingClient({ signalingUrl: 'wss://x/', openSocket });
     const host = client.hostRoom(PAYLOAD);
     const onError = vi.fn();
     const onReady = vi.fn();
@@ -422,10 +396,10 @@ describe('createWorkerSignalingClient — host + guest projection', () => {
   });
 
   test('a join error before confirm maps to onError so the lobby can reject', async () => {
-    const worker = new FakeWorker({ errorOnJoin: 'room-not-found' });
-    const client = createWorkerSignalingClient({
+    const relay = new FakeRelay({ errorOnJoin: 'room-not-found' });
+    const client = createRelaySignalingClient({
       signalingUrl: 'wss://signaling.test/',
-      openSocket: worker.open,
+      openSocket: relay.open,
       createConnection: makeRtcFactory().create,
     });
     const guest = client.joinRoom('NOPE00');
@@ -438,33 +412,31 @@ describe('createWorkerSignalingClient — host + guest projection', () => {
     expect(onJoined).not.toHaveBeenCalled();
   });
 
-  test('host: a guest drop before connect maps to a recoverable signaling-failed', async () => {
-    const worker = new FakeWorker({ guestLeftAfterCreate: true });
-    const client = createWorkerSignalingClient({
+  test('host: a guest drop before connect goes back to waiting', async () => {
+    const relay = new FakeRelay({ guestLeftAfterCreate: true });
+    const client = createRelaySignalingClient({
       signalingUrl: 'wss://signaling.test/',
-      openSocket: worker.open,
+      openSocket: relay.open,
       createConnection: makeRtcFactory().create,
     });
     const host = client.hostRoom(PAYLOAD);
-    const onCreated = vi.fn();
+    const onPeerLeft = vi.fn();
     const onError = vi.fn();
-    host.onCreated(onCreated);
+    host.onPeerLeft(onPeerLeft);
     host.onError(onError);
     await flush();
-    // The room id was shown first, THEN the recoverable error (peer-disconnected
-    // → signaling-failed, not the guest-facing "Host disconnected" string).
-    expect(onCreated).toHaveBeenCalled();
-    expect(onError).toHaveBeenCalledWith({ code: 'signaling-failed' });
+    expect(onPeerLeft).toHaveBeenCalledWith({ reason: 'peer-disconnected' });
+    expect(onError).not.toHaveBeenCalled(); // the room is still open
   });
 
   test('guest: a host drop after confirm maps to onClosed (Host disconnected)', async () => {
-    const worker = new FakeWorker({ hostLeftAfterJoin: true });
-    const client = createWorkerSignalingClient({
+    const relay = new FakeRelay({ hostLeftAfterJoin: true });
+    const client = createRelaySignalingClient({
       signalingUrl: 'wss://signaling.test/',
-      openSocket: worker.open,
+      openSocket: relay.open,
       createConnection: makeRtcFactory().create,
     });
-    const guest = client.joinRoom(worker.roomId);
+    const guest = client.joinRoom(relay.roomId);
     const onJoined = vi.fn();
     const onClosed = vi.fn();
     const onError = vi.fn();

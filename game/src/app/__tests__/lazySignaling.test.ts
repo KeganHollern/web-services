@@ -23,7 +23,7 @@ describe('createLazySignalingClient', () => {
   test('a room behaves as if the code had been there from the start', async () => {
     const stub = createStubSignalingClient();
     const hostRoom = vi.spyOn(stub, 'hostRoom');
-    const room = createLazySignalingClient(async () => stub).hostRoom(PAYLOAD, 'token');
+    const room = createLazySignalingClient(async () => stub).hostRoom(PAYLOAD);
     const seen: string[] = [];
     room.onCreated(() => seen.push('created'));
     room.onPeerJoined(() => seen.push('joined'));
@@ -32,7 +32,7 @@ describe('createLazySignalingClient', () => {
     const off = room.onPeerJoined(() => seen.push('unwanted'));
     off();
     await settle();
-    expect(hostRoom).toHaveBeenCalledWith(PAYLOAD, 'token');
+    expect(hostRoom).toHaveBeenCalledWith(PAYLOAD);
     const session = hostRoom.mock.results[0]!.value;
     session.__simulateGuestJoin();
     session.__simulateGuestLeft();

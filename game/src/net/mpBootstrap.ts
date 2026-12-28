@@ -21,12 +21,12 @@
 // commands in `(peerId asc, cmd-idx asc)` order (galaxy-commands.md). For the two clients
 // to commit bit-identical command lists every tick, BOTH must hold the SAME pair of ids —
 // only the local/remote split flips. That holds because:
-//   - the Worker assigns `hostPeerId` / `guestPeerId` and hands each to both
+//   - the relay assigns `hostPeerId` / `guestPeerId` and hands each to both
 //     sides (signaling.md): the host learns the guest's id on `peer-joined`, the guest
 //     learns the host's id on `peer-joined`;
 //   - `WebRtcPeer.id` is the REMOTE peer's id (webrtcPeer.ts file header), so the
 //     host's remote peer is `guestPeerId` and the guest's is `hostPeerId`;
-//   - `localPeerId` here is THIS client's own Worker-assigned id, so the host's
+//   - `localPeerId` here is THIS client's own relay-assigned id, so the host's
 //     self-loop is `hostPeerId` and the guest's is `guestPeerId`.
 // Net: both Schedulers see `{ hostPeerId, guestPeerId }` and sort identically.
 // Surfacing the guest's own id to the guest (so its self-loop id matches what
@@ -61,7 +61,7 @@ import type { Peer, PeerId } from '@session/peer';
 import type { Session } from '@session/session';
 
 export type MultiplayerPeerSetOptions = {
-  // THIS client's own Worker-assigned peer id (signaling.md): the host's own
+  // THIS client's own relay-assigned peer id (signaling.md): the host's own
   // id from `created`, the guest's own id (which the signaling layer must
   // surface). The local human's self-loop peer is built with this id, so it
   // matches the id the remote client calls this peer by.

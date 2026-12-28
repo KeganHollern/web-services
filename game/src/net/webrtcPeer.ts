@@ -84,6 +84,12 @@ export function createWebRtcPeer(id: PeerId, handles: WebRtcPeerHandles): Peer {
   channel.binaryType = 'arraybuffer';
   if (unreliableChannel !== undefined) unreliableChannel.binaryType = 'arraybuffer';
 
+  // A tab that is closed goes away without a word, and the other player would sit
+  // in front of a frozen game for several seconds. Hanging up tells them at once.
+  // `fireClose` isn't for this: nobody is left here to hear about it.
+  const hangUp = (): void => connection.close();
+  globalThis.addEventListener?.('pagehide', hangUp);
+
   // The single funnel every teardown path routes through, so "fires exactly
   // once" holds no matter which transport signal trips first (local close,
   // channel close, connection-state change). The first caller wins; the rest
@@ -91,6 +97,7 @@ export function createWebRtcPeer(id: PeerId, handles: WebRtcPeerHandles): Peer {
   const fireClose = (reason: CloseReason): void => {
     if (closed) return;
     closed = true;
+    globalThis.removeEventListener?.('pagehide', hangUp);
     closeReason = reason;
     preGateBuffer = null;
     const listeners = Array.from(closeListeners);

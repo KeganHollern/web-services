@@ -202,6 +202,9 @@ export type LobbyRootProps = {
   // Injectable signaling transport. Defaults to a stub for tests
   // (src/net); main.ts passes the real client.
   readonly signalingClient?: SignalingClient;
+  // The code of a room from an invite link. The menu then opens on Join
+  // Multiplayer and connects at once.
+  readonly invitedTo?: string;
 };
 
 function LobbyRootView(props: LobbyRootProps): JSX.Element {
@@ -217,6 +220,14 @@ function LobbyRootView(props: LobbyRootProps): JSX.Element {
     onResolve: resolve,
   });
   onCleanup(() => signaling.dispose());
+
+  let invite = props.invitedTo ?? null;
+  const takeInvite = (): string | null => {
+    const roomId = invite;
+    invite = null;
+    return roomId;
+  };
+  if (invite !== null) store.navigate({ kind: 'mp/guest-join' });
 
   // Fading artwork backdrop (LobbyBackdrop.ts). Created ONCE on this persistent
   // root — not inside the per-route switch — so the rotation keeps running
@@ -254,7 +265,7 @@ function LobbyRootView(props: LobbyRootProps): JSX.Element {
   onCleanup(() => window.removeEventListener('keydown', onKeyDown));
 
   const child: LobbyChildProps = { store, resolve, signaling };
-  const mp: MultiplayerFlowProps = { store, signaling };
+  const mp: MultiplayerFlowProps = { store, signaling, takeInvite };
 
   return html`
     <div data-testid=${LOBBY_ROOT_TESTID} style=${ROOT_OVERLAY_STYLE}>

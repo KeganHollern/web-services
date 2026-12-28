@@ -22,7 +22,7 @@ export {
   type StubSignalingClient,
   type StubSignalingDeps,
 } from './signalingStub';
-export { createWorkerSignalingClient, type WorkerSignalingDeps } from './realSignalingClient';
+export { createRelaySignalingClient, type RelaySignalingDeps } from './realSignalingClient';
 export {
   SignalingError,
   connectAsGuest,

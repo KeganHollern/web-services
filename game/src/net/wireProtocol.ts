@@ -1,14 +1,13 @@
-// Client-side view of the signaling wire protocol (signaling.md). This MIRRORS
-// the authoritative server-side shape, which isn't in this repository yet: the
-// signaling Worker is a separately deployable service that must NOT depend on
-// `src/`, and the client must not depend on the Worker package, so the two
-// declare the same envelope independently. Keep them in lock-step — a
-// divergence is a wire break.
+// Client-side view of the signaling wire protocol (signaling.md). The relay is
+// part of the website's server (`server/api/game/`, written in Go), so both
+// sides declare the same envelope. Keep them in lock-step — a divergence is a
+// wire break. A test of the server compares the version, the form of the room
+// codes and the sides.
 //
 // Only the subset `connectAsHost` / `connectAsGuest` (peer.ts) actually
 // produce or consume is modelled here. The `signal.payload` is opaque to the
-// Worker; its *client-side* shape (offer / answer / ICE) is `SignalPayload`
-// below — the Worker never inspects it, but both peers agree on it.
+// relay; its *client-side* shape (offer / answer / ICE) is `SignalPayload`
+// below — the relay never inspects it, but both peers agree on it.
 //
 // No runtime imports from solid-js/web, three, miniplex, or the DOM — pure
 // types plus two tiny constructors, so the connect flow stays Node-testable
@@ -17,21 +16,21 @@
 import type { EraId, FactionId } from '@core/types';
 import type { PeerId } from '@session/peer';
 
-// Protocol version (signaling.md). The Worker rejects any inbound message with
+// Protocol version (signaling.md). The relay rejects any inbound message with
 // another `v` with `error { code: 'signaling-failed' }`, so two clients of
-// different versions never meet in a room. Raise it (here and in the Worker)
+// different versions never meet in a room. Raise it (here and in the relay)
 // when the messages or the side and era ids in them change.
 export const PROTOCOL_VERSION = 2 as const;
 export type ProtocolVersion = typeof PROTOCOL_VERSION;
 
 // A single ICE server entry as it arrives on the wire (signaling.md). It is
 // directly consumable by `new RTCPeerConnection({ iceServers })`, so we type it
-// as the DOM `RTCIceServer` — the Worker's structural `{ urls, username?,
+// as the DOM `RTCIceServer` — the relay's structural `{ urls, username?,
 // credential? }` is assignable to it.
 export type IceServer = RTCIceServer;
 
 // -----------------------------------------------------------------------------
-// Client → Worker messages (signaling.md)
+// Client → relay messages (signaling.md)
 // -----------------------------------------------------------------------------
 
 export interface CreateMessage {
@@ -56,7 +55,7 @@ export interface SignalMessage {
   readonly t: 'signal';
   readonly id: string;
   readonly to: PeerId;
-  readonly payload: SignalPayload; // opaque to the Worker; relayed verbatim
+  readonly payload: SignalPayload; // opaque to the relay; relayed verbatim
   readonly msgId: string; // preserved end-to-end for client-side dedup
 }
 
@@ -69,7 +68,7 @@ export interface LeaveMessage {
 export type ClientMessage = CreateMessage | JoinMessage | SignalMessage | LeaveMessage;
 
 // -----------------------------------------------------------------------------
-// Worker → Client messages (signaling.md)
+// relay → Client messages (signaling.md)
 // -----------------------------------------------------------------------------
 
 export interface CreatedMessage {
@@ -137,7 +136,7 @@ export type ServerMessage =
   | PeerLeftMessage
   | ErrorMessage;
 
-// The error codes the Worker sends (signaling.md), declared here so wire-decode
+// The error codes the relay sends (signaling.md), declared here so wire-decode
 // stays self-contained. `@net/signaling`'s `SignalingErrorCode` has the same ones
 // plus those only the client itself reports.
 export type WireErrorCode =
@@ -146,23 +145,24 @@ export type WireErrorCode =
   | 'room-expired'
   | 'signaling-failed'
   | 'peer-disconnected'
-  | 'rate-limited'
-  | 'verification-failed';
+  | 'rate-limited';
 
 // -----------------------------------------------------------------------------
-// SDP / ICE relay payload (signaling.md — opaque to the Worker)
+// SDP / ICE relay payload (signaling.md — opaque to the relay)
 // -----------------------------------------------------------------------------
 
 // The client-side shape of `signal.payload`. The offerer (host) sends `offer`
 // then trickles `ice`; the answerer (guest) replies `answer` then trickles
-// `ice`. The Worker never parses this — it routes by `to` peerId only.
+// `ice`. The relay never parses this — it routes by `to` peerId only.
 export type SignalPayload =
   | { readonly kind: 'offer'; readonly description: RTCSessionDescriptionInit }
   | { readonly kind: 'answer'; readonly description: RTCSessionDescriptionInit }
-  | { readonly kind: 'ice'; readonly candidate: RTCIceCandidateInit };
+  | { readonly kind: 'ice'; readonly candidate: RTCIceCandidateInit }
+  // The sender found no way to connect directly and gives up.
+  | { readonly kind: 'failed' };
 
 // -----------------------------------------------------------------------------
-// Type guards (the Worker tags by `t`; the two `peer-joined` shapes by `era`)
+// Type guards (the relay tags by `t`; the two `peer-joined` shapes by `era`)
 // -----------------------------------------------------------------------------
 
 export function isGuestPeerJoined(

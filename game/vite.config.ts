@@ -108,6 +108,12 @@ export default defineConfig({
   define: {
     __BUILD_ID__: JSON.stringify(buildId),
   },
+  server: {
+    // Online play needs the website's server: `PORT=8080 go run .` in server/.
+    proxy: {
+      '/api': { target: process.env.API_TARGET ?? 'http://localhost:8080', ws: true },
+    },
+  },
   resolve: {
     alias: {
       '@core': alias('core'),

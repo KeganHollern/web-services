@@ -35,6 +35,9 @@ import type { LobbyStore } from './routes';
 export type MultiplayerFlowProps = {
   readonly store: LobbyStore;
   readonly signaling: LobbySignaling;
+  // The code from an invite link, only for the first caller. After a failed or
+  // canceled try the player comes back to an empty screen.
+  readonly takeInvite: () => string | null;
 };
 
 // `mp/host-wait` — the host's `CreateRoomScreen`. The controller's route effect
@@ -51,7 +54,6 @@ export function HostWaitView(props: MultiplayerFlowProps): JSX.Element {
           peerStatus: signaling.hostStatus(),
           errorMessage: signaling.hostErrorMessage(),
           onCancel: () => signaling.cancelHost(),
-          onProvideToken: (token: string) => signaling.provideHostToken(token),
         })}
     </div>
   ` as unknown as JSX.Element;
@@ -64,8 +66,8 @@ export function HostWaitView(props: MultiplayerFlowProps): JSX.Element {
 export function GuestJoinView(props: MultiplayerFlowProps): JSX.Element {
   const { signaling } = props;
   return JoinRoomScreen({
-    onConnect: (roomId: string, turnstileToken: string) =>
-      signaling.joinGuest(roomId, turnstileToken),
+    onConnect: (roomId: string) => signaling.joinGuest(roomId),
+    invitedTo: props.takeInvite(),
     // `mp/guest-join`'s only back target is root; disconnect any in-flight
     // join and pop.
     onBack: () => signaling.disconnectGuest(),

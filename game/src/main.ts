@@ -7,6 +7,7 @@ import { bootstrapUiSfx } from '@audio/uiSfx';
 import { installAudioUnlockListener, whenAudioUnlocked } from '@audio/unlock';
 import type { LobbyResult, MpHandoff } from '@lobby/types';
 import { mountLobbyRoot } from '@ui/lobby/LobbyRoot';
+import { readInvite } from '@net/invite';
 import { bindUiScaleTarget } from '@ui/uiScale';
 import { mountUpdateBanner } from '@ui/updateBanner';
 
@@ -88,17 +89,19 @@ function openMenu(): void {
   // has to listen before the host sends the map (launchGalaxy.ts).
   let online: { readonly game: Game; readonly net: Multiplayer } | null = null;
 
+  const invite = readInvite(window.location.href);
+  if (invite !== null) history.replaceState(null, '', invite.rest);
+
   const lobby = mountLobbyRoot(lobbyHost, {
-    // The production Worker-backed signaling client. SP resolves without ever
+    invitedTo: invite?.roomId,
+    // The production relay-backed signaling client. SP resolves without ever
     // touching it (the SP ModePicker calls onResolve directly); only the MP
-    // host/guest routes drive a real WebRTC handshake through it. It reads
-    // VITE_SIGNALING_URL. Without it, `pnpm dev` looks for a relay on this
-    // computer and a build has no online play.
+    // host/guest routes drive a real WebRTC handshake through it.
     signalingClient: createLazySignalingClient(async () => {
       const [game, net] = await Promise.all([loadGame(), loadMultiplayer()]);
       game.getStage();
       online = { game, net };
-      return net.createWorkerSignalingClient();
+      return net.createRelaySignalingClient();
     }),
     onResolve: (result, mp) => void start(result, mp),
   });

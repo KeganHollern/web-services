@@ -63,8 +63,7 @@ describe('SIGNALING_ERROR_STRINGS (signaling.md — closed enum → 1:1 strings)
     'signaling-failed',
     'peer-disconnected',
     'rate-limited',
-    'verification-failed',
-    'online-unavailable',
+    'no-direct-connection',
   ];
 
   test('every code has a non-empty user-visible string', () => {
@@ -79,7 +78,7 @@ describe('SIGNALING_ERROR_STRINGS (signaling.md — closed enum → 1:1 strings)
 
   test('room-not-found adopts the signaling.md string', () => {
     expect(SIGNALING_ERROR_STRINGS['room-not-found']).toBe(
-      'Room not found. Check the code and try again.',
+      'No open room has this code. Check it, or ask for a new one.',
     );
   });
 });

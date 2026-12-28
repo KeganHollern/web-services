@@ -65,30 +65,22 @@ function recordingClient(): {
   client: SignalingClient;
   hosts: StubHostSession[];
   guests: StubGuestSession[];
-  hostTokens: Array<string | undefined>;
-  guestTokens: Array<string | undefined>;
 } {
   const base = createStubSignalingClient();
   const hosts: StubHostSession[] = [];
   const guests: StubGuestSession[] = [];
-  const hostTokens: Array<string | undefined> = [];
-  const guestTokens: Array<string | undefined> = [];
   return {
     hosts,
     guests,
-    hostTokens,
-    guestTokens,
     client: {
-      hostRoom(payload, turnstileToken): StubHostSession {
+      hostRoom(payload): StubHostSession {
         const s = base.hostRoom(payload);
         hosts.push(s);
-        hostTokens.push(turnstileToken);
         return s;
       },
-      joinRoom(roomId, turnstileToken): StubGuestSession {
+      joinRoom(roomId): StubGuestSession {
         const s = base.joinRoom(roomId);
         guests.push(s);
-        guestTokens.push(turnstileToken);
         return s;
       },
     },
@@ -100,8 +92,8 @@ function recordingClient(): {
 // -----------------------------------------------------------------------------
 
 describe('nextHostPeerStatus', () => {
-  test('the happy path: verifying → waiting → connecting → connected', () => {
-    let s: HostPeerStatus = 'verifying';
+  test('the happy path: opening → waiting → connecting → connected', () => {
+    let s: HostPeerStatus = 'opening';
     s = nextHostPeerStatus(s, 'created');
     expect(s).toBe('waiting');
     s = nextHostPeerStatus(s, 'peer-joined');
@@ -183,6 +175,7 @@ describe('hostPayloadFromResult', () => {
 
 describe('CreateRoomScreen copy', () => {
   test('each status maps to its status line', () => {
+    expect(createRoomStatusLine('opening')).toBe(HOSTING.opening);
     expect(createRoomStatusLine('waiting')).toBe(HOSTING.waiting);
     expect(createRoomStatusLine('connecting')).toBe(HOSTING.connecting);
     expect(createRoomStatusLine('connected')).toBe(HOSTING.connected);
@@ -194,6 +187,7 @@ describe('CreateRoomScreen copy', () => {
   });
 
   test('the room id + copy are shown only while waiting (copy hidden once joining)', () => {
+    expect(showsRoomId('opening')).toBe(false);
     expect(showsRoomId('waiting')).toBe(true);
     expect(showsRoomId('connecting')).toBe(false);
     expect(showsRoomId('connected')).toBe(false);
@@ -229,8 +223,8 @@ describe('formatJoinConfirm', () => {
 // -----------------------------------------------------------------------------
 
 describe('createLobbySignaling — host flow', () => {
-  test('host verifies (Turnstile), then parks on the room id, then guest connect drives the bootstrap', async () => {
-    const { client, hosts, hostTokens } = recordingClient();
+  test('host parks on the room id, then guest connect drives the bootstrap', async () => {
+    const { client, hosts } = recordingClient();
     const onResolve = vi.fn();
     let disposeRoot!: () => void;
 
@@ -244,22 +238,14 @@ describe('createLobbySignaling — host flow', () => {
       return { store, signaling };
     });
 
-    // SECURITY gate: the host parks in `verifying` and does NOT open a room
-    // socket until the Turnstile token arrives.
+    expect(ctx.signaling.hostStatus()).toBe('opening');
     await settle();
-    expect(ctx.signaling.hostStatus()).toBe('verifying');
-    expect(hosts).toHaveLength(0);
-
-    // The widget supplies the token (the dev dummy here) → room opens.
-    ctx.signaling.provideHostToken('host-token');
-    await settle();
-    // `created` landed: room id shown, waiting; the token rode the CREATE call.
+    // `created` landed: room id shown, waiting.
     expect(ctx.signaling.hostRoomId()).not.toBe('');
     expect(ctx.signaling.hostStatus()).toBe('waiting');
     expect(hosts).toHaveLength(1);
-    expect(hostTokens).toEqual(['host-token']);
-    // Idempotent: a second token (widget re-fire / reset) does not reopen.
-    ctx.signaling.provideHostToken('host-token-2');
+    // Idempotent: the route effect may fire again.
+    ctx.signaling.startHost(NEW_GAME_MP);
     expect(hosts).toHaveLength(1);
 
     hosts[0].__simulateGuestJoin();
@@ -287,9 +273,9 @@ describe('createLobbySignaling — host flow', () => {
     const { client, hosts } = recordingClient();
     const payloads: Array<unknown> = [];
     const recordingPayloadClient: SignalingClient = {
-      hostRoom(payload, token) {
+      hostRoom(payload) {
         payloads.push(payload);
-        return client.hostRoom(payload, token);
+        return client.hostRoom(payload);
       },
       joinRoom: client.joinRoom.bind(client),
     };
@@ -315,12 +301,11 @@ describe('createLobbySignaling — host flow', () => {
       return { signaling };
     });
 
-    // Token arrives while the save is still loading: the room must NOT
-    // open yet (there is no payload to advertise).
-    ctx.signaling.provideHostToken('host-token');
+    // While the save is still loading, the room must NOT open yet (there is
+    // no payload to advertise).
     await settle();
     expect(hosts).toHaveLength(0);
-    expect(ctx.signaling.hostStatus()).toBe('verifying');
+    expect(ctx.signaling.hostStatus()).toBe('opening');
 
     // The save resolves → the payload derives from the SAVED era and the
     // host's faction pick → the room opens.
@@ -364,7 +349,6 @@ describe('createLobbySignaling — host flow', () => {
       const store = createLobbyStore({ kind: 'mp/host-wait', result: LOAD_SAVE_MP });
       const signaling = createLobbySignaling({ client, store, onResolve: vi.fn(), loadGame });
       signaling.startHost(LOAD_SAVE_MP);
-      signaling.provideHostToken('host-token');
       return { signaling };
     });
     await settle();
@@ -390,7 +374,6 @@ describe('createLobbySignaling — host flow', () => {
       const store = createLobbyStore({ kind: 'mp/host-wait', result: LOAD_SAVE_MP });
       const signaling = createLobbySignaling({ client, store, onResolve: vi.fn(), loadGame });
       signaling.startHost(LOAD_SAVE_MP);
-      signaling.provideHostToken('host-token');
       return { signaling };
     });
     ctx.signaling.cancelHost();
@@ -414,7 +397,6 @@ describe('createLobbySignaling — host flow', () => {
       const store = createLobbyStore({ kind: 'mp/host-wait', result: NEW_GAME_MP });
       const signaling = createLobbySignaling({ client, store, onResolve: vi.fn() });
       signaling.startHost(NEW_GAME_MP);
-      signaling.provideHostToken('host-token');
       return { signaling };
     });
 
@@ -441,7 +423,6 @@ describe('createLobbySignaling — host flow', () => {
       store.navigate({ kind: 'mp/host-wait', result: NEW_GAME_MP });
       const signaling = createLobbySignaling({ client, store, onResolve: vi.fn() });
       signaling.startHost(NEW_GAME_MP);
-      signaling.provideHostToken('host-token');
       return { store, signaling };
     });
 
@@ -537,7 +518,7 @@ describe('createLobbySignaling — guest flow', () => {
 
   test('a connect failure rejects joinGuest with the user-visible string', async () => {
     // A client whose guest session emits only `error` (room-not-found) — the
-    // real Worker sends `error` instead of `peer-joined` for a bad room id, so
+    // real relay sends `error` instead of `peer-joined` for a bad room id, so
     // the two never both fire. Deferred to a microtask so it lands after the
     // controller has subscribed.
     const client: SignalingClient = {
@@ -568,7 +549,7 @@ describe('createLobbySignaling — guest flow', () => {
     });
 
     await expect(ctx.signaling.joinGuest('NOPE00')).rejects.toThrow(
-      'Room not found. Check the code and try again.',
+      'No open room has this code. Check it, or ask for a new one.',
     );
     await settle();
     // The failed join must NOT navigate to confirm (the dead session's

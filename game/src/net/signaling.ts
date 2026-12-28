@@ -17,7 +17,7 @@
 //   4. peer left / error → the disconnect edge cases
 //
 // The `SignalingClient` interface is what `createLobbySignaling`
-// (ui/lobby/signalingController.ts) talks to. The game uses the Worker-backed
+// (ui/lobby/signalingController.ts) talks to. The game uses the relay-backed
 // client (`realSignalingClient.ts`); tests use a stub (`signalingStub.ts`)
 // that fakes these four moments with no real network.
 //
@@ -41,25 +41,22 @@ export type SignalingErrorCode =
   | 'signaling-failed'
   | 'peer-disconnected'
   | 'rate-limited'
-  | 'verification-failed'
-  // Never sent by the Worker: this build has no signaling address.
-  | 'online-unavailable';
+  // Never sent by the relay: the two browsers can't reach each other.
+  | 'no-direct-connection';
 
 // User-visible strings, sourced from signaling.md (Errors).
 // `peer-disconnected` carries the GUEST-facing wording ("Host disconnected."):
 // on the host side a guest drop is a silent `waiting` revert, so the string is
 // only ever rendered to a guest whose host vanished.
 export const SIGNALING_ERROR_STRINGS: Record<SignalingErrorCode, string> = {
-  'room-not-found': 'Room not found. Check the code and try again.',
+  'room-not-found': 'No open room has this code. Check it, or ask for a new one.',
   'room-full': 'Room is already full.',
-  'room-expired': 'Room expired. Ask the host to create a new room.',
+  'room-expired': 'The room closed after 10 minutes. Open a new one.',
   'signaling-failed': 'Connection failed. Try again.',
   'peer-disconnected': 'Host disconnected.',
-  // SECURITY gate rejections, surfaced over the same
-  // typed-`error` path as the rest.
-  'rate-limited': 'Too many attempts. Please wait a moment and try again.',
-  'verification-failed': 'Verification failed. Please try again.',
-  'online-unavailable': 'Online play isn’t available.',
+  'rate-limited': 'Too many attempts. Wait a minute and try again.',
+  'no-direct-connection':
+    'The two computers can’t reach each other. One of the networks may be blocking it.',
 };
 
 // -----------------------------------------------------------------------------
@@ -70,7 +67,7 @@ export const SIGNALING_ERROR_STRINGS: Record<SignalingErrorCode, string> = {
 // faction pair, delivered to the guest on `peer-joined` BEFORE any SDP
 // exchange. The guest's `JoinConfirmScreen` renders entirely from this; the
 // guest never sees an era / faction picker (lobby.md host authority).
-// `guestFactionId` is computed by the Worker from the era's two-faction set
+// `guestFactionId` is computed by the relay from the era's two-faction set
 // (signaling.md) so the guest does not recompute the pair locally.
 export type HostBootstrapPayload = {
   readonly era: EraId;
@@ -88,7 +85,7 @@ export const ROOM_ID_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 export const ROOM_ID_LENGTH = 6;
 
 /**
- * Allocate a candidate room ID. The real Worker owns uniqueness (collision
+ * Allocate a candidate room ID. The real relay owns uniqueness (collision
  * retry against the DO store, signaling.md); the lobby just renders whatever id
  * it is handed (lobby.md). `rng` is injectable so tests can pin the id —
  * room-id generation is NOT sim code (it lives in `src/net`, outside the
@@ -109,7 +106,7 @@ export function generateRoomId(rng: () => number = Math.random): string {
 // -----------------------------------------------------------------------------
 
 // The host's view of a room. Created by `SignalingClient.hostRoom`; mirrors the
-// Worker→host messages of signaling.md that the lobby reacts to.
+// relay→host messages of signaling.md that the lobby reacts to.
 export interface HostSession {
   /** `created` (signaling.md): the room ID is allocated. The host renders
    *  it and sits in `peerStatus: 'waiting'`. */
@@ -132,7 +129,7 @@ export interface HostSession {
 }
 
 // The guest's view of a room. Created by `SignalingClient.joinRoom`; mirrors the
-// Worker→guest messages of signaling.md.
+// relay→guest messages of signaling.md.
 export interface GuestSession {
   /** `peer-joined` to guest (signaling.md): the host-authoritative
    *  payload, the host's id, and the guest's OWN id. The guest renders
@@ -165,19 +162,17 @@ export interface GuestSession {
 
 // The transport the lobby's MP flow talks to. `hostRoom` opens a room (sends
 // `create`); `joinRoom` joins one (sends `join`). `realSignalingClient.ts`
-// implements it over the Worker WebSocket, `signalingStub.ts` fakes it for
+// implements it over the relay WebSocket, `signalingStub.ts` fakes it for
 // tests.
 export interface SignalingClient {
   /**
    * Open a room as host. `payload` is the host-authoritative era + faction
-   * pair the Worker echoes to the guest on `peer-joined`. It may be `null` for
+   * pair the relay echoes to the guest on `peer-joined`. It may be `null` for
    * the `load-save` MP host: that pair is only known after the saved
    * `GalaxyState` loads (its `era` drives the guest faction, lobby.md), so the
    * real client resolves it after loading. The stub ignores it.
    */
-  hostRoom(payload: HostBootstrapPayload | null, turnstileToken?: string): HostSession;
-  /** Join a room as guest by its (host-shared) room ID. `turnstileToken` is the
-   *  Cloudflare Turnstile human-verification token (SECURITY); optional so the
-   *  stub and tests omit it (the Worker skips verification with no secret). */
-  joinRoom(roomId: string, turnstileToken?: string): GuestSession;
+  hostRoom(payload: HostBootstrapPayload | null): HostSession;
+  /** Join a room as guest by its (host-shared) room ID. */
+  joinRoom(roomId: string): GuestSession;
 }

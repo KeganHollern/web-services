@@ -71,8 +71,8 @@ export function createLazySignalingClient(load: () => Promise<SignalingClient>):
   }
 
   return {
-    hostRoom(payload, turnstileToken) {
-      const room = open((client) => client.hostRoom(payload, turnstileToken));
+    hostRoom(payload) {
+      const room = open((client) => client.hostRoom(payload));
       return {
         onCreated: (cb) => room.listen((s) => s.onCreated(cb)),
         onPeerJoined: (cb) => room.listen((s) => s.onPeerJoined(cb)),
@@ -82,8 +82,8 @@ export function createLazySignalingClient(load: () => Promise<SignalingClient>):
         close: room.close,
       };
     },
-    joinRoom(roomId, turnstileToken) {
-      const room = open((client) => client.joinRoom(roomId, turnstileToken));
+    joinRoom(roomId) {
+      const room = open((client) => client.joinRoom(roomId));
       return {
         onPeerJoined: (cb) => room.listen((s) => s.onPeerJoined(cb)),
         onPeerReady: (cb) => room.listen((s) => s.onPeerReady(cb)),

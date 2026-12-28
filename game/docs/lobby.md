@@ -15,7 +15,6 @@ The code calls this part the lobby.
 | `src/ui/lobby/EraPicker.ts`, `FactionPicker.ts`, `ModePicker.ts`, `DifficultyPicker.ts`, `SlotPicker.ts` | One step each |
 | `src/ui/lobby/MultiplayerFlow.ts` | Screens for online play: `CreateRoomScreen.ts`, `JoinRoomScreen.ts`, `JoinConfirmScreen.ts` |
 | `src/ui/lobby/signalingController.ts` | What happens while two players connect |
-| `src/ui/lobby/TurnstileWidget.ts` | Check for bots |
 | `src/ui/lobby/SettingsScreen.ts` | Volume and size of the interface |
 | `src/ui/lobby/CreditsScreen.ts` | Who made what is in the game |
 | `src/ui/lobby/MenuTitle.ts`, `menu-title.svg` | The logo. `node tools/logo/build.mjs` makes it from the name in `src/content/text/game.ts`, together with the icons and the picture for shared links |
@@ -38,11 +37,13 @@ Load Save ─► save ─► side ─► single player or multiplayer ─┬─�
                                                            └─► host, wait
 
 Join Multiplayer ─► room code ─► what the host has chosen ─► starts
+      ▲
+      └── an invite link starts here and fills in the code
 ```
 
 The screens are kept in a stack, and each one carries what has been chosen so far. Going back removes the top one, so earlier choices stay. Esc does the same as the back button, except on the two screens where a player waits for the other one.
 
-Reloading the page always starts at the main menu.
+Reloading the page always starts at the main menu, also after an invite link.
 
 ### Which game
 
@@ -62,19 +63,19 @@ The list is described in [persistence.md](./persistence.md#loading-from-the-menu
 
 ## Online play
 
-The host chooses the game and gets a room code of six letters and digits. The other player types it in, sees what the host has chosen, and the game starts by itself once the two are connected. How the connection is made is in [signaling.md](./signaling.md).
+The host chooses the game and gets a room code of six letters and digits, and a link with that code. The other player opens the link or types the code in, sees what the host has chosen, and the game starts by itself once the two are connected. How the connection is made is in [signaling.md](./signaling.md).
 
 **The host's screen** goes through these states:
 
 | State | Meaning |
 | --- | --- |
-| `verifying` | Checking that it isn't a bot. The room opens after that |
-| `waiting` | The code is shown |
-| `connecting` | The other player has joined |
+| `opening` | Asking the relay for a room |
+| `waiting` | The code is shown, with buttons to copy the link or the code |
+| `connecting` | The other player has joined. If they leave again, it goes back to `waiting` |
 | `connected` | The game starts |
 | `error` | It failed. The only way on is back to the menu |
 
-**The guest** needs a code and the check for bots before *Connect* works. If joining fails, the reason is shown and the player can try again. If the host leaves before the start, the screen says so.
+**The guest** needs a code before *Connect* works. With an invite link the game connects by itself. If joining fails, the reason is shown and the player can try again. If the host leaves before the start, the screen says so.
 
 The controller belongs to the main screen, because the connection has to survive the change from one screen to the next.
 
@@ -85,10 +86,6 @@ When both are connected, each side hands an `MpHandoff` to `src/main.ts`: the co
 1. Both measure how long a message takes and choose their input delay. See [sessions.md](./sessions.md#input-delay).
 2. The host makes the starting state, from a new game or from its save, and sends it to the guest (`src/net/galaxyInit.ts`). The guest never makes its own. So both start from the same state, and a saved game can be played online even though only the host has the save.
 3. Both start their session.
-
-### Check for bots
-
-If the build has a `VITE_TURNSTILE_SITE_KEY`, hosting and joining show Cloudflare's Turnstile check. Without it, the check is skipped and a fixed dummy text is sent instead. The server only accepts that if it has no secret key either.
 
 ## From the result to a game
 

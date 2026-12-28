@@ -8,9 +8,9 @@
 //      `close()` teardown, and the close-reason matrix (local / remote /
 //      transport-error) firing EXACTLY once.
 //   2. `connectAsHost` + `connectAsGuest` (peer.ts) end-to-end against a MOCKED
-//      signaling Worker + a fake WebRTC stack — the full create → peer-joined →
+//      relay + a fake WebRTC stack — the full create → peer-joined →
 //      offer/answer/ICE → channel-open handshake, TURN ICE servers wired from
-//      the Worker's reply, the host-authoritative bootstrap payload surfaced to
+//      the relay's reply, the host-authoritative bootstrap payload surfaced to
 //      the guest, bytes flowing both ways, and a remote disconnect propagating
 //      to `onClose`.
 //
@@ -276,6 +276,28 @@ describe('createWebRtcPeer — Peer contract (sessions.md)', () => {
   });
 });
 
+describe('createWebRtcPeer — a closed tab', () => {
+  test('hangs up, so that the other player hears about it at once', () => {
+    const page = new EventTarget();
+    vi.stubGlobal('addEventListener', page.addEventListener.bind(page));
+    vi.stubGlobal('removeEventListener', page.removeEventListener.bind(page));
+    try {
+      const open = makeUnitFakes();
+      wrap(open.channel, open.connection);
+      page.dispatchEvent(new Event('pagehide'));
+      expect(open.connection.closeCalls).toBe(1);
+
+      // Nothing is left behind by a game that is over.
+      const ended = makeUnitFakes();
+      wrap(ended.channel, ended.connection).close();
+      page.dispatchEvent(new Event('pagehide'));
+      expect(ended.connection.closeCalls).toBe(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
 describe('createWebRtcPeer — lossy redundancy lane (Peer.sendUnreliable)', () => {
   function makeWithUnreliable(unreliableState = 'open') {
     const { channel, connection } = makeUnitFakes('open');
@@ -490,15 +512,24 @@ class FakeConnection {
   dataChannelInits: RTCDataChannelInit[] = [];
   closeCalls = 0;
   readonly config: RTCConfiguration;
-  private readonly role: 'a' | 'b';
+  // 'a' is the host. It makes the reliable channel, and before the lossy one.
+  private role: 'a' | 'b' = 'b';
   private readonly link: FakeLink;
   private localSet = false;
   private remoteSet = false;
 
-  constructor(config: RTCConfiguration, role: 'a' | 'b', link: FakeLink) {
+  private readonly blocked: boolean;
+
+  constructor(config: RTCConfiguration, link: FakeLink, blocked = false) {
     this.config = config;
-    this.role = role;
     this.link = link;
+    this.blocked = blocked;
+  }
+
+  /** No way to the other side was found. */
+  fail(): void {
+    this.connectionState = 'failed';
+    this.onconnectionstatechange?.();
   }
 
   // Mirrors the real signature far enough to route the two channel kinds:
@@ -509,9 +540,14 @@ class FakeConnection {
     if (init?.negotiated === true) {
       this.dataChannelInits.push(init);
       if (this.role === 'a') this.link.aUnreliable = ch;
-      else this.link.bUnreliable = ch;
+      else {
+        this.link.b = this;
+        this.link.bUnreliable = ch;
+      }
       return ch;
     }
+    this.role = 'a';
+    this.link.a = this;
     this.channel = ch;
     this.link.aChannel = ch;
     return ch;
@@ -556,6 +592,7 @@ class FakeConnection {
     });
   }
   private maybeConnect(): void {
+    if (this.blocked) return;
     if (this.localSet && this.remoteSet && this.connectionState !== 'connected') {
       queueMicrotask(() => {
         this.connectionState = 'connected';
@@ -566,29 +603,33 @@ class FakeConnection {
   }
 }
 
-function makeRtcFactory() {
-  const link = new FakeLink();
+function makeRtcFactory(opts: { readonly blocked?: boolean } = {}) {
+  let link = new FakeLink();
   const connections: FakeConnection[] = [];
-  let n = 0;
   const create = (config: RTCConfiguration): RTCPeerConnection => {
-    const role: 'a' | 'b' = n === 0 ? 'a' : 'b';
-    n++;
-    const conn = new FakeConnection(config, role, link);
-    if (role === 'a') link.a = conn;
-    else link.b = conn;
+    const conn = new FakeConnection(config, link, opts.blocked === true);
     connections.push(conn);
     return conn as unknown as RTCPeerConnection;
   };
-  return { create, connections, link };
+  return {
+    create,
+    connections,
+    get link(): FakeLink {
+      return link;
+    },
+    /** The next two connections are a new pair. */
+    reset(): void {
+      link = new FakeLink();
+    },
+  };
 }
 
 // =============================================================================
-// Mocked signaling Worker — routes two fake sockets per signaling.md.
+// Mocked relay — routes two fake sockets per signaling.md.
 // =============================================================================
 
-interface WorkerOpts {
+interface RelayOpts {
   errorOnJoin?: string;
-  hostPeerLeftAfterCreate?: boolean;
   hostErrorAfterCreate?: string;
 }
 
@@ -642,7 +683,7 @@ class FakeSocket implements SignalingSocket {
   }
 }
 
-class FakeWorker {
+class FakeRelay {
   hostSocket: FakeSocket | null = null;
   guestSocket: FakeSocket | null = null;
   readonly roomId = 'ROOM01';
@@ -650,18 +691,15 @@ class FakeWorker {
   readonly guestPeerId = 'guest-ROOM01-bbbb';
   signalCount = 0;
   readonly iceServers: RTCIceServer[];
-  private readonly opts: WorkerOpts;
+  private readonly opts: RelayOpts;
 
-  constructor(iceServers: RTCIceServer[], opts: WorkerOpts = {}) {
+  constructor(iceServers: RTCIceServer[], opts: RelayOpts = {}) {
     this.iceServers = iceServers;
     this.opts = opts;
   }
 
-  open = (url: string): SignalingSocket => {
-    const isGuest = url.includes('room=');
+  open = (): SignalingSocket => {
     const socket = new FakeSocket((data) => this.route(socket, data));
-    if (isGuest) this.guestSocket = socket;
-    else this.hostSocket = socket;
     queueMicrotask(() => {
       if (!socket.closed) socket.fireOpen();
     });
@@ -672,22 +710,20 @@ class FakeWorker {
     const msg = JSON.parse(raw) as Record<string, unknown>;
     switch (msg.t) {
       case 'create':
+        this.hostSocket = from;
         from.deliver({
           t: 'created',
           roomId: this.roomId,
           peerId: this.hostPeerId,
           iceServers: this.iceServers,
         });
-        // Optional host-side abort paths (signaling.md) used to drive the
-        // connectAsHost rejection branches.
-        if (this.opts.hostPeerLeftAfterCreate) {
-          from.deliver({ t: 'peer-left', peerId: this.guestPeerId, reason: 'peer-disconnected' });
-        }
+        // Drives the rejection branch of connectAsHost.
         if (this.opts.hostErrorAfterCreate) {
           from.deliver({ t: 'error', code: this.opts.hostErrorAfterCreate });
         }
         return;
       case 'join':
+        this.guestSocket = from;
         if (this.opts.errorOnJoin) {
           from.deliver({ t: 'error', code: this.opts.errorOnJoin, msgId: msg.id });
           return;
@@ -723,73 +759,12 @@ const ICE_SERVERS: RTCIceServer[] = [
 ];
 
 // =============================================================================
-// SECURITY: the Turnstile token rides the WS upgrade URL as `?ts=`
-// =============================================================================
-
-describe('Turnstile token on the upgrade URL (SECURITY)', () => {
-  // Capture the URL `openSocket` is dialed with (called synchronously inside the
-  // connect primitives), then leave the inert socket idle — the returned promise
-  // never settles, so we swallow it.
-  function captureUrl(): { openSocket: (url: string) => SignalingSocket; url(): string } {
-    let captured = '';
-    const openSocket = (url: string): SignalingSocket => {
-      captured = url;
-      return {
-        send: () => {},
-        close: () => {},
-        onOpen: () => {},
-        onMessage: () => {},
-        onClose: () => {},
-        onError: () => {},
-      };
-    };
-    return { openSocket, url: () => captured };
-  }
-
-  test('connectAsHost appends ?ts= (CREATE — no room param)', () => {
-    const cap = captureUrl();
-    void connectAsHost({
-      era: 'armistice',
-      hostFactionId: 'charter',
-      signalingUrl: 'wss://signaling.test/',
-      openSocket: cap.openSocket,
-      turnstileToken: 'TOK-HOST',
-    }).catch(() => {});
-    const u = new URL(cap.url());
-    expect(u.searchParams.get('ts')).toBe('TOK-HOST');
-    expect(u.searchParams.has('room')).toBe(false);
-  });
-
-  test('connectAsGuest appends both ?room= and ?ts= (JOIN)', () => {
-    const cap = captureUrl();
-    void connectAsGuest('ROOM01', {
-      signalingUrl: 'wss://signaling.test/',
-      openSocket: cap.openSocket,
-      turnstileToken: 'TOK-GUEST',
-    }).catch(() => {});
-    const u = new URL(cap.url());
-    expect(u.searchParams.get('room')).toBe('ROOM01');
-    expect(u.searchParams.get('ts')).toBe('TOK-GUEST');
-  });
-
-  test('no token → no ts param (back-compat with the keyless path)', () => {
-    const cap = captureUrl();
-    void connectAsGuest('ROOM02', {
-      signalingUrl: 'wss://signaling.test/',
-      openSocket: cap.openSocket,
-    }).catch(() => {});
-    const u = new URL(cap.url());
-    expect(u.searchParams.has('ts')).toBe(false);
-  });
-});
-
-// =============================================================================
 // Integration: connectAsHost + connectAsGuest end-to-end
 // =============================================================================
 
 describe('connectAsHost + connectAsGuest — end-to-end (signaling.md)', () => {
   test('both sides negotiate to an open data channel and resolve a Peer', async () => {
-    const worker = new FakeWorker(ICE_SERVERS);
+    const relay = new FakeRelay(ICE_SERVERS);
     const rtc = makeRtcFactory();
     const onRoomCreated = vi.fn();
     const onGuestJoined = vi.fn();
@@ -799,14 +774,14 @@ describe('connectAsHost + connectAsGuest — end-to-end (signaling.md)', () => {
       era: 'armistice',
       hostFactionId: 'charter',
       signalingUrl: 'wss://signaling.test/',
-      openSocket: worker.open,
+      openSocket: relay.open,
       createConnection: rtc.create,
       onRoomCreated,
       onGuestJoined,
     });
-    const guestP = connectAsGuest(worker.roomId, {
+    const guestP = connectAsGuest(relay.roomId, {
       signalingUrl: 'wss://signaling.test/',
-      openSocket: worker.open,
+      openSocket: relay.open,
       createConnection: rtc.create,
       onBootstrap,
     });
@@ -814,40 +789,40 @@ describe('connectAsHost + connectAsGuest — end-to-end (signaling.md)', () => {
     const [hostPeer, guestPeer] = await Promise.all([hostP, guestP]);
 
     // The peer's id names the REMOTE end (sessions.md).
-    expect(hostPeer.id).toBe(worker.guestPeerId);
-    expect(guestPeer.id).toBe(worker.hostPeerId);
+    expect(hostPeer.id).toBe(relay.guestPeerId);
+    expect(guestPeer.id).toBe(relay.hostPeerId);
 
     // Host saw the allocated room id (signaling.md `created`) + the guest.
     expect(onRoomCreated).toHaveBeenCalledWith({
-      roomId: worker.roomId,
-      selfPeerId: worker.hostPeerId,
+      roomId: relay.roomId,
+      selfPeerId: relay.hostPeerId,
     });
-    expect(onGuestJoined).toHaveBeenCalledWith({ guestPeerId: worker.guestPeerId });
+    expect(onGuestJoined).toHaveBeenCalledWith({ guestPeerId: relay.guestPeerId });
 
     // Guest got the host-authoritative bootstrap payload BEFORE the peer,
-    // including its OWN worker-assigned id (needed so both clients agree on the
+    // including its OWN relay-assigned id (needed so both clients agree on the
     // {hostPeerId, guestPeerId} pair the Scheduler sorts by).
     expect(onBootstrap).toHaveBeenCalledWith({
       payload: { era: 'armistice', hostFactionId: 'charter', guestFactionId: 'marshalate' },
-      hostPeerId: worker.hostPeerId,
-      selfPeerId: worker.guestPeerId,
+      hostPeerId: relay.hostPeerId,
+      selfPeerId: relay.guestPeerId,
     });
   });
 
-  test('configures RTCPeerConnection iceServers from the Worker TURN reply (signaling.md)', async () => {
-    const worker = new FakeWorker(ICE_SERVERS);
+  test('configures RTCPeerConnection iceServers from the relay TURN reply (signaling.md)', async () => {
+    const relay = new FakeRelay(ICE_SERVERS);
     const rtc = makeRtcFactory();
     await Promise.all([
       connectAsHost({
         era: 'armistice',
         hostFactionId: 'charter',
         signalingUrl: 'wss://signaling.test/',
-        openSocket: worker.open,
+        openSocket: relay.open,
         createConnection: rtc.create,
       }),
-      connectAsGuest(worker.roomId, {
+      connectAsGuest(relay.roomId, {
         signalingUrl: 'wss://signaling.test/',
-        openSocket: worker.open,
+        openSocket: relay.open,
         createConnection: rtc.create,
       }),
     ]);
@@ -859,19 +834,19 @@ describe('connectAsHost + connectAsGuest — end-to-end (signaling.md)', () => {
   });
 
   test('the data channel carries bytes in both directions', async () => {
-    const worker = new FakeWorker(ICE_SERVERS);
+    const relay = new FakeRelay(ICE_SERVERS);
     const rtc = makeRtcFactory();
     const [hostPeer, guestPeer] = await Promise.all([
       connectAsHost({
         era: 'armistice',
         hostFactionId: 'charter',
         signalingUrl: 'wss://signaling.test/',
-        openSocket: worker.open,
+        openSocket: relay.open,
         createConnection: rtc.create,
       }),
-      connectAsGuest(worker.roomId, {
+      connectAsGuest(relay.roomId, {
         signalingUrl: 'wss://signaling.test/',
-        openSocket: worker.open,
+        openSocket: relay.open,
         createConnection: rtc.create,
       }),
     ]);
@@ -890,19 +865,19 @@ describe('connectAsHost + connectAsGuest — end-to-end (signaling.md)', () => {
   });
 
   test('both sides pre-create the negotiated lossy lane and it carries bytes', async () => {
-    const worker = new FakeWorker(ICE_SERVERS);
+    const relay = new FakeRelay(ICE_SERVERS);
     const rtc = makeRtcFactory();
     const [hostPeer, guestPeer] = await Promise.all([
       connectAsHost({
         era: 'armistice',
         hostFactionId: 'charter',
         signalingUrl: 'wss://signaling.test/',
-        openSocket: worker.open,
+        openSocket: relay.open,
         createConnection: rtc.create,
       }),
-      connectAsGuest(worker.roomId, {
+      connectAsGuest(relay.roomId, {
         signalingUrl: 'wss://signaling.test/',
-        openSocket: worker.open,
+        openSocket: relay.open,
         createConnection: rtc.create,
       }),
     ]);
@@ -935,19 +910,19 @@ describe('connectAsHost + connectAsGuest — end-to-end (signaling.md)', () => {
   });
 
   test('exercises ICE trickle: candidates are relayed and added on both ends', async () => {
-    const worker = new FakeWorker(ICE_SERVERS);
+    const relay = new FakeRelay(ICE_SERVERS);
     const rtc = makeRtcFactory();
     await Promise.all([
       connectAsHost({
         era: 'armistice',
         hostFactionId: 'charter',
         signalingUrl: 'wss://signaling.test/',
-        openSocket: worker.open,
+        openSocket: relay.open,
         createConnection: rtc.create,
       }),
-      connectAsGuest(worker.roomId, {
+      connectAsGuest(relay.roomId, {
         signalingUrl: 'wss://signaling.test/',
-        openSocket: worker.open,
+        openSocket: relay.open,
         createConnection: rtc.create,
       }),
     ]);
@@ -960,19 +935,19 @@ describe('connectAsHost + connectAsGuest — end-to-end (signaling.md)', () => {
   });
 
   test("a remote disconnect after connect fires the survivor peer's onClose { remote }", async () => {
-    const worker = new FakeWorker(ICE_SERVERS);
+    const relay = new FakeRelay(ICE_SERVERS);
     const rtc = makeRtcFactory();
     const [hostPeer, guestPeer] = await Promise.all([
       connectAsHost({
         era: 'armistice',
         hostFactionId: 'charter',
         signalingUrl: 'wss://signaling.test/',
-        openSocket: worker.open,
+        openSocket: relay.open,
         createConnection: rtc.create,
       }),
-      connectAsGuest(worker.roomId, {
+      connectAsGuest(relay.roomId, {
         signalingUrl: 'wss://signaling.test/',
-        openSocket: worker.open,
+        openSocket: relay.open,
         createConnection: rtc.create,
       }),
     ]);
@@ -987,12 +962,12 @@ describe('connectAsHost + connectAsGuest — end-to-end (signaling.md)', () => {
   });
 
   test('closing the signaling socket before connect rejects with signaling-failed', async () => {
-    const worker = new FakeWorker(ICE_SERVERS);
+    const relay = new FakeRelay(ICE_SERVERS);
     const rtc = makeRtcFactory();
     const guestP = connectAsGuest('ROOM01', {
       signalingUrl: 'wss://signaling.test/',
-      openSocket: (url) => {
-        const s = worker.open(url) as unknown as FakeSocket;
+      openSocket: () => {
+        const s = relay.open() as unknown as FakeSocket;
         // Drop the socket before any handshake message arrives.
         queueMicrotask(() => s.close());
         return s;
@@ -1003,12 +978,12 @@ describe('connectAsHost + connectAsGuest — end-to-end (signaling.md)', () => {
   });
 
   test('aborting the signal before connect rejects with signaling-failed (lobby cancel)', async () => {
-    const worker = new FakeWorker(ICE_SERVERS);
+    const relay = new FakeRelay(ICE_SERVERS);
     const rtc = makeRtcFactory();
     const abort = new AbortController();
-    const guestP = connectAsGuest(worker.roomId, {
+    const guestP = connectAsGuest(relay.roomId, {
       signalingUrl: 'wss://signaling.test/',
-      openSocket: worker.open,
+      openSocket: relay.open,
       createConnection: rtc.create,
       signal: abort.signal,
     });
@@ -1017,13 +992,13 @@ describe('connectAsHost + connectAsGuest — end-to-end (signaling.md)', () => {
   });
 
   test('an already-aborted signal rejects immediately', async () => {
-    const worker = new FakeWorker(ICE_SERVERS);
+    const relay = new FakeRelay(ICE_SERVERS);
     const rtc = makeRtcFactory();
     const hostP = connectAsHost({
       era: 'armistice',
       hostFactionId: 'charter',
       signalingUrl: 'wss://signaling.test/',
-      openSocket: worker.open,
+      openSocket: relay.open,
       createConnection: rtc.create,
       signal: AbortSignal.abort(),
     });
@@ -1031,7 +1006,7 @@ describe('connectAsHost + connectAsGuest — end-to-end (signaling.md)', () => {
   });
 
   test('carries optional nicknames on create / join (signaling.md)', async () => {
-    const worker = new FakeWorker(ICE_SERVERS);
+    const relay = new FakeRelay(ICE_SERVERS);
     const rtc = makeRtcFactory();
     await Promise.all([
       connectAsHost({
@@ -1039,49 +1014,155 @@ describe('connectAsHost + connectAsGuest — end-to-end (signaling.md)', () => {
         hostFactionId: 'charter',
         hostNickname: 'Ida',
         signalingUrl: 'wss://signaling.test/',
-        openSocket: worker.open,
+        openSocket: relay.open,
         createConnection: rtc.create,
       }),
-      connectAsGuest(worker.roomId, {
+      connectAsGuest(relay.roomId, {
         guestNickname: 'Tom',
         signalingUrl: 'wss://signaling.test/',
-        openSocket: worker.open,
+        openSocket: relay.open,
         createConnection: rtc.create,
       }),
     ]);
 
-    const createMsg = worker
+    const createMsg = relay
       .hostSocket!.sent.map((s) => JSON.parse(s))
       .find((m) => m.t === 'create');
-    const joinMsg = worker.guestSocket!.sent.map((s) => JSON.parse(s)).find((m) => m.t === 'join');
+    const joinMsg = relay.guestSocket!.sent.map((s) => JSON.parse(s)).find((m) => m.t === 'join');
     expect(createMsg.hostNickname).toBe('Ida');
     expect(joinMsg.guestNickname).toBe('Tom');
   });
 });
 
 describe('connectAsHost — pre-connect failures (signaling.md)', () => {
-  test('rejects peer-disconnected when the guest leaves before the channel opens', async () => {
-    const worker = new FakeWorker(ICE_SERVERS, { hostPeerLeftAfterCreate: true });
+  test('a guest who leaves before the channel opens makes room for the next one', async () => {
+    const relay = new FakeRelay(ICE_SERVERS);
     const rtc = makeRtcFactory();
+    const events: string[] = [];
     const hostP = connectAsHost({
       era: 'armistice',
       hostFactionId: 'charter',
       signalingUrl: 'wss://signaling.test/',
-      openSocket: worker.open,
+      openSocket: relay.open,
+      createConnection: rtc.create,
+      onGuestJoined: () => events.push('joined'),
+      onGuestLeft: () => events.push('left'),
+    });
+    await flush();
+    relay.hostSocket!.deliver({ t: 'peer-joined', peerId: 'guest-ROOM01-gone' });
+    await flush();
+    relay.hostSocket!.deliver({ t: 'peer-left', peerId: 'guest-ROOM01-gone' });
+    await flush();
+    expect(events).toEqual(['joined', 'left']);
+    expect(rtc.connections[0].closeCalls).toBe(1);
+    expect(relay.hostSocket!.closed).toBe(false); // the room is still open
+
+    rtc.reset();
+    const guestPeer = await connectAsGuest(relay.roomId, {
+      signalingUrl: 'wss://signaling.test/',
+      openSocket: relay.open,
       createConnection: rtc.create,
     });
-    await expect(hostP).rejects.toBeInstanceOf(SignalingError);
-    await expect(hostP).rejects.toMatchObject({ code: 'peer-disconnected' });
+    const hostPeer = await hostP;
+    expect(events).toEqual(['joined', 'left', 'joined']);
+    expect(hostPeer.id).toBe(relay.guestPeerId);
+    expect(guestPeer.id).toBe(relay.hostPeerId);
   });
 
-  test('rejects with the Worker error code (e.g. signaling-failed)', async () => {
-    const worker = new FakeWorker(ICE_SERVERS, { hostErrorAfterCreate: 'signaling-failed' });
+  test('stays at the relay until the guest is connected too', async () => {
+    // Its channel opens first. If it left right away, the relay would tell the
+    // guest that the host is gone, and the guest would give up.
+    const relay = new FakeRelay(ICE_SERVERS);
     const rtc = makeRtcFactory();
     const hostP = connectAsHost({
       era: 'armistice',
       hostFactionId: 'charter',
       signalingUrl: 'wss://signaling.test/',
-      openSocket: worker.open,
+      openSocket: relay.open,
+      createConnection: rtc.create,
+    });
+    await flush();
+    const guestP = connectAsGuest(relay.roomId, {
+      signalingUrl: 'wss://signaling.test/',
+      openSocket: relay.open,
+      createConnection: rtc.create,
+    });
+    const [hostPeer] = await Promise.all([hostP, guestP]);
+    await flush();
+    expect(relay.guestSocket!.closed).toBe(true);
+    expect(relay.hostSocket!.closed).toBe(false);
+
+    const onClose = vi.fn();
+    hostPeer.onClose(onClose);
+    relay.hostSocket!.deliver({ t: 'peer-left', peerId: relay.guestPeerId });
+    await flush();
+    expect(relay.hostSocket!.closed).toBe(true);
+    expect(onClose).not.toHaveBeenCalled(); // the game goes on
+  });
+
+  test('gives up after 30 seconds when the browser never says that it failed', async () => {
+    vi.useFakeTimers();
+    try {
+      const relay = new FakeRelay(ICE_SERVERS);
+      const rtc = makeRtcFactory({ blocked: true });
+      const ended: string[] = [];
+      const options = {
+        signalingUrl: 'wss://signaling.test/',
+        openSocket: relay.open,
+        createConnection: rtc.create,
+      };
+      connectAsHost({ era: 'armistice', hostFactionId: 'charter', ...options }).catch(
+        (e: SignalingError) => ended.push(`host ${e.code}`),
+      );
+      await vi.advanceTimersByTimeAsync(60_000); // waiting for a guest may take longer
+      expect(ended).toEqual([]);
+      connectAsGuest(relay.roomId, options).catch((e: SignalingError) =>
+        ended.push(`guest ${e.code}`),
+      );
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(ended).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(ended.sort()).toEqual(['guest no-direct-connection', 'host no-direct-connection']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('without a direct connection both hear the reason', async () => {
+    for (const first of ['host', 'guest'] as const) {
+      const relay = new FakeRelay(ICE_SERVERS);
+      const rtc = makeRtcFactory({ blocked: true });
+      const hostP = connectAsHost({
+        era: 'armistice',
+        hostFactionId: 'charter',
+        signalingUrl: 'wss://signaling.test/',
+        openSocket: relay.open,
+        createConnection: rtc.create,
+      });
+      hostP.catch(() => {});
+      await flush();
+      const guestP = connectAsGuest(relay.roomId, {
+        signalingUrl: 'wss://signaling.test/',
+        openSocket: relay.open,
+        createConnection: rtc.create,
+      });
+      guestP.catch(() => {});
+      await flush();
+      // Only one of them notices by itself.
+      (first === 'host' ? rtc.link.a : rtc.link.b)!.fail();
+      await expect(hostP).rejects.toMatchObject({ code: 'no-direct-connection' });
+      await expect(guestP).rejects.toMatchObject({ code: 'no-direct-connection' });
+    }
+  });
+
+  test('rejects with the relay error code (e.g. signaling-failed)', async () => {
+    const relay = new FakeRelay(ICE_SERVERS, { hostErrorAfterCreate: 'signaling-failed' });
+    const rtc = makeRtcFactory();
+    const hostP = connectAsHost({
+      era: 'armistice',
+      hostFactionId: 'charter',
+      signalingUrl: 'wss://signaling.test/',
+      openSocket: relay.open,
       createConnection: rtc.create,
     });
     await expect(hostP).rejects.toMatchObject({ code: 'signaling-failed' });
@@ -1090,11 +1171,11 @@ describe('connectAsHost — pre-connect failures (signaling.md)', () => {
 
 describe('connectAsGuest — error mapping (signaling.md)', () => {
   test('rejects with a SignalingError carrying room-not-found on a bad room id', async () => {
-    const worker = new FakeWorker(ICE_SERVERS, { errorOnJoin: 'room-not-found' });
+    const relay = new FakeRelay(ICE_SERVERS, { errorOnJoin: 'room-not-found' });
     const rtc = makeRtcFactory();
     const guestP = connectAsGuest('NOPE00', {
       signalingUrl: 'wss://signaling.test/',
-      openSocket: worker.open,
+      openSocket: relay.open,
       createConnection: rtc.create,
     });
     await expect(guestP).rejects.toBeInstanceOf(SignalingError);

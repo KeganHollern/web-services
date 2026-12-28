@@ -8,9 +8,9 @@
 // (Era → Faction → Mode), so this screen only reports connection progress.
 //
 //   | peerStatus  | UI                                           |
-//   | verifying   | the check for bots                           |
-//   | waiting     | room code + copy button                      |
-//   | connecting  | status line only; copy button hidden         |
+//   | opening     | status line only                             |
+//   | waiting     | room code + buttons to copy the link or code |
+//   | connecting  | status line only; nothing to copy            |
 //   | connected   | status line (transitions out within a tick)  |
 //   | error       | error detail + back button                   |
 //
@@ -20,17 +20,18 @@
 //
 // Why `solid-js/html` (not JSX): see EraPicker.ts header.
 
-import type { JSX } from 'solid-js';
+import { createSignal, type JSX } from 'solid-js';
 import html from 'solid-js/html';
 
 import { audioBus } from '@audio/bus';
 import { HOSTING } from '@content/text/connection';
+import { inviteLink } from '@net/invite';
 
 import { cardSize } from './cardSize';
 import type { HostPeerStatus } from './signalingController';
-import { TurnstileWidget } from './TurnstileWidget';
 
 export const CREATE_ROOM_TESTID = 'create-room-screen';
+export const CREATE_ROOM_COPY_LINK_TESTID = 'create-room-copy-link';
 export const CREATE_ROOM_COPY_TESTID = 'create-room-copy';
 export const CREATE_ROOM_CANCEL_TESTID = 'create-room-cancel';
 
@@ -44,8 +45,8 @@ export const CREATE_ROOM_CANCEL_TESTID = 'create-room-cancel';
 // Vitest, so the strings are verified here, not by scraping DOM).
 export function createRoomStatusLine(status: HostPeerStatus, errorMessage?: string | null): string {
   switch (status) {
-    case 'verifying':
-      return HOSTING.verifying;
+    case 'opening':
+      return HOSTING.opening;
     case 'waiting':
       return HOSTING.waiting;
     case 'connecting':
@@ -151,20 +152,39 @@ export type CreateRoomScreenProps = {
   readonly onCancel: () => void;
   // Error detail shown in the `error` state (defaults to the generic string).
   readonly errorMessage?: string | null;
-  // Receives the Turnstile token (SECURITY) while `verifying`, opening the room
-  // socket (signalingController.provideHostToken).
-  readonly onProvideToken?: (turnstileToken: string) => void;
 };
 
-function copyRoomId(roomId: string): void {
-  // Best-effort clipboard copy for manual smoke; feature-detected so the
-  // headless / SSR path is a no-op. Never throws into the click handler.
-  try {
-    const clip = (globalThis as { navigator?: Navigator }).navigator?.clipboard;
-    if (clip && typeof clip.writeText === 'function') void clip.writeText(roomId);
-  } catch {
-    /* clipboard unavailable — manual copy from the displayed id */
-  }
+/** A button that copies something and then says for a moment whether it did. */
+function copyButton(testid: string, label: string, text: () => string): JSX.Element {
+  const [shown, setShown] = createSignal(label);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const say = (result: string): void => {
+    clearTimeout(timer);
+    setShown(result);
+    timer = setTimeout(() => setShown(label), 2000);
+  };
+  const copy = async (): Promise<void> => {
+    try {
+      // Browsers only have the clipboard on pages with https and on localhost.
+      await navigator.clipboard.writeText(text());
+      say(HOSTING.copied);
+    } catch {
+      say(HOSTING.copyFailed);
+    }
+  };
+  return html`
+    <button
+      type="button"
+      data-testid=${testid}
+      style=${BUTTON_STYLE}
+      onClick=${(): void => {
+        audioBus.emit('ui.menuButton', {});
+        void copy();
+      }}
+    >
+      ${shown}
+    </button>
+  ` as unknown as JSX.Element;
 }
 
 export function CreateRoomScreen(props: CreateRoomScreenProps): JSX.Element {
@@ -175,25 +195,13 @@ export function CreateRoomScreen(props: CreateRoomScreenProps): JSX.Element {
   return html`
     <div data-testid=${CREATE_ROOM_TESTID} data-status=${status} style=${CARD_STYLE}>
       <h1 style=${TITLE_STYLE}>${HOSTING.title}</h1>
-      ${status === 'verifying'
-        ? TurnstileWidget({
-            onToken: (token: string): void => props.onProvideToken?.(token),
-          })
-        : null}
       ${showsRoomId(status)
         ? (html`
             <div style=${ROOM_ID_STYLE} data-testid="create-room-id">${props.roomId}</div>
-            <button
-              type="button"
-              data-testid=${CREATE_ROOM_COPY_TESTID}
-              style=${BUTTON_STYLE}
-              onClick=${(): void => {
-                audioBus.emit('ui.menuButton', {});
-                copyRoomId(props.roomId);
-              }}
-            >
-              Copy room code
-            </button>
+            ${copyButton(CREATE_ROOM_COPY_LINK_TESTID, HOSTING.copyLink, () =>
+              inviteLink(location.href, props.roomId),
+            )}
+            ${copyButton(CREATE_ROOM_COPY_TESTID, HOSTING.copyCode, () => props.roomId)}
           ` as unknown as JSX.Element)
         : null}
       <p style=${isError ? ERROR_STYLE : STATUS_STYLE}>

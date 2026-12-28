@@ -1,8 +1,8 @@
 // JoinConfirmScreen — the guest of an online game sees what the host has chosen
 // (lobby.md).
 //
-// It shows the game, the host's side, the guest's side, and that the host
-// hasn't started yet. No editable fields — the host is authoritative on era +
+// It shows the game, the host's side and the guest's side while the two
+// browsers connect. The game then starts by itself. No editable fields — the host is authoritative on era +
 // faction, so the guest only confirms. Cancel disconnects and returns to
 // `mp/guest-join`.
 //
@@ -174,7 +174,7 @@ export function JoinConfirmScreen(props: JoinConfirmScreenProps): JSX.Element {
       <h1 style=${TITLE_STYLE}>${JOINING.confirmTitle}</h1>
       ${detailRow(JOINING.era, labels.eraLabel)} ${detailRow(JOINING.host, labels.hostName)}
       ${detailRow(JOINING.you, labels.guestName)}
-      <p style=${WAIT_STYLE}>${JOINING.waiting}</p>
+      <p style=${WAIT_STYLE}>${JOINING.connecting}</p>
       <button
         type="button"
         data-testid=${JOIN_CONFIRM_CANCEL_TESTID}

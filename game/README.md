@@ -13,7 +13,7 @@ pnpm dev          # http://localhost:5173
 
 `http://localhost:5173/?scene=galaxy` skips the menu and starts a game. More such pages are listed in [docs/rendering.md](./docs/rendering.md#test-pages).
 
-Playing online also needs a small server, which isn't in this repository yet. What it has to do is in [docs/signaling.md](./docs/signaling.md).
+Playing online also needs the website's server, which introduces the two players to each other. How to start both is in [docs/deployment.md](./docs/deployment.md#on-your-own-computer).
 
 ## Test it
 

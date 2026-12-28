@@ -23,7 +23,7 @@ Feel free to open a PR and make changes, but if you do anything complex I won't 
 | edit | Done | Collaborative markdown editor |
 | share | Done | Zero-trust P2P screen sharing via WebRTC (server relays opaque ciphertext only) |
 | ping | WIP | Ping game |
-| armistice | Done | Space strategy game against the computer. Online play isn't connected yet |
+| armistice | Done | Space strategy game against the computer or another player. Online, the two browsers talk to each other directly |
 
 ## Dependencies
 

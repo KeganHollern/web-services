@@ -2,9 +2,7 @@
 
 Online, the two browsers talk to each other directly over WebRTC. To find each other they need a small server first, the relay. It opens a room, passes a few messages back and forth, and is out of the game as soon as the connection stands. No game data goes through it.
 
-A build that doesn't know its address (`VITE_SIGNALING_URL`) can only be played against the computer. [deployment.md](./deployment.md) lists what it needs.
-
-**The relay isn't in this repository yet**, so online play is off. This page says what the game expects from it.
+The relay is part of the website's server: [`server/api/game/`](../../server/api/game/README.md). The game looks for it at `/api/game/ws` on the server that sent the page. `VITE_SIGNALING_URL` changes that; see [deployment.md](./deployment.md#settings).
 
 ## Files
 
@@ -17,18 +15,30 @@ A build that doesn't know its address (`VITE_SIGNALING_URL`) can only be played 
 | `src/net/signaling.ts` | The interface for the menu, the messages for errors, the form of room codes |
 | `src/net/signalingStub.ts` | A stand-in without a server, for tests |
 | `src/net/wireProtocol.ts` | The messages to and from the relay |
+| `src/net/invite.ts` | Links that lead into a room |
 | `src/net/webrtcPeer.ts` | The finished connection |
 | `src/net/galaxyInit.ts` | Sends the starting state to the guest |
 | `src/ui/lobby/signalingController.ts` | Joins it to the screens; see [lobby.md](./lobby.md#online-play) |
 
+**On the server**
+
+| File | What it does |
+| --- | --- |
+| `server/api/game/hub.go` | The rooms |
+| `server/api/game/player.go` | One connection, and the form of the messages |
+| `server/api/game/limiter.go` | The limits for each address |
+| `server/api/game/router.go` | The address of the relay, and who may use it |
+
 ## How two browsers connect
 
 1. The host opens a WebSocket to the relay and sends `create`. The relay makes a room and answers with its code.
-2. The guest opens one with the code in the address (`?room=`) and sends `join`. It gets the host's choices, the host learns that somebody is there.
+2. The guest opens one too and sends `join` with the code. It gets the host's choices, the host learns that somebody is there.
 3. The host makes a WebRTC offer, the guest answers. Both also send the network addresses at which they can be reached (ICE). The relay passes all of this on without reading it.
-4. The data channel opens. Both close their WebSocket. From here on everything goes directly.
+4. The data channel opens. From here on everything goes directly. The guest closes its WebSocket, the relay tells the host, and the host closes its own. If the host left first, a guest whose channel isn't open yet would think that the host is gone.
 
-If anything fails before step 4, the try is over and the menu shows the reason.
+If anything fails before step 4, the try is over and the menu shows the reason. A player who can't get through sends that to the other one (`failed`), so both see the same reason. If there is no connection 30 seconds after the guest has joined, that counts as failed too: a browser that finds no way at all never says so.
+
+The code is only in a message and never in the address of the relay, because addresses end up in the logs of servers.
 
 There are two data channels: `lockstep`, which delivers everything in order, and `lockstep-lossy`, which carries copies and may lose some. What they are for is in [sessions.md](./sessions.md#bad-connections).
 
@@ -39,11 +49,11 @@ Afterward nothing reconnects. When the connection breaks, the game ends for both
 - A code has six characters from `0123456789ABCDEFGHJKMNPQRSTVWXYZ`. I, L, O and U are left out because they are easy to mix up with others.
 - A room holds two players.
 - A room closes 10 minutes after the last message, or when the host leaves.
-- If the guest leaves, the relay keeps the room, but the game doesn't use that: the host sees an error and has to open a new room.
+- If the guest leaves before the game starts, the room stays open and the next one can join with the same code.
 
 The messages of a room have to be handled one after another.
 
-The relay makes the ids of both players. Both browsers must know both ids, because commands are sorted by them. That is why the guest gets its own id back as `selfPeerId`.
+The relay makes the ids of both players. They begin with `host-` and `guest-`. Both browsers must know both ids, because commands are sorted by them. That is why the guest gets its own id back as `selfPeerId`.
 
 ## Messages
 
@@ -69,6 +79,14 @@ JSON, one object per message, always with `v` (2, `PROTOCOL_VERSION`), `t` (the 
 
 The same `signal` can arrive twice, so the browser remembers each `msgId`.
 
+The `payload` of a `signal` is one of these. The relay doesn't look at it.
+
+| `kind` | Carries |
+| --- | --- |
+| `offer`, `answer` | `description` |
+| `ice` | `candidate` |
+| `failed` | Nothing. The sender can't connect and gives up |
+
 ### Errors
 
 | Code | When |
@@ -78,26 +96,27 @@ The same `signal` can arrive twice, so the browser remembers each `msgId`.
 | `room-expired` | 10 minutes without a message |
 | `signaling-failed` | Anything else that went wrong |
 | `peer-disconnected` | The other one has left |
-| `rate-limited` | Too many tries from one address |
-| `verification-failed` | The check for bots failed |
+| `rate-limited` | Too many tries from one address, or too many open rooms |
+| `no-direct-connection` | The two browsers can't reach each other. This one comes from the game, not from the relay |
+
+The relay closes the connection after an error.
 
 The words for the player are in `SIGNALING_ERROR_STRINGS` in `src/net/signaling.ts`.
 
+## Invite links
+
+`/armistice/?room=CODE` opens the menu and joins that room at once. The host's screen has a button that copies this link. The game takes the code out of the address bar right away, so that reloading the page doesn't try to join again. The server leaves the code out of its log too.
+
 ## Protection
 
-The relay checks every connection before it looks at a room:
+- **Limits for each network address:** 5 new rooms and 15 tries to join a minute. There are about a billion codes, so guessing one is hopeless.
+- **Limits for everybody together:** 500 open rooms, and 16 KiB for a message.
+- **Only the website's own pages** can use the relay. Other pages are refused by their `Origin`.
 
-1. **Limits for each network address:** 5 new rooms and 15 tries to join a minute.
-2. **Check for bots** with Cloudflare Turnstile. The browser gets a token from the check and sends it in the address (`?ts=`), because a WebSocket can't carry other headers. The relay asks Cloudflare whether it is real.
-
-A refused connection gets a proper error message, so the player sees the reason.
-
-**Without `TURNSTILE_SECRET_KEY` the relay skips the second check.** That is meant for local work. A public relay needs the key.
+There is no check for bots. A refused player gets a proper error message and so sees the reason. How the server finds out the address of a player is in [its README](../../server/api/game/README.md#limits).
 
 ## When a direct connection isn't possible
 
-Some networks don't allow direct connections. Then the data has to go through a TURN server. The relay asks Cloudflare for access to one, valid for 6 hours, and passes it to both browsers. A game that needs TURN can break when that time is over.
+Some networks don't allow direct connections. Then the data would have to go through a TURN server, and there is none yet. Both players see that their computers can't reach each other.
 
-Without access data for TURN, or when Cloudflare doesn't answer, both only get the address of a STUN server. That is enough for most home networks.
-
-The browsers never see the key for TURN, only the access made for them.
+Until then both get the address of a STUN server, which tells a browser its public address. That is enough for most home networks.
