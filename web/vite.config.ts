@@ -11,6 +11,8 @@ import sharp from "sharp";
 import { defineConfig, type Plugin } from 'vite';
 import { ViteImageOptimizer } from "vite-plugin-image-optimizer";
 import { nodePolyfills } from 'vite-plugin-node-polyfills';
+import { fillGameHead, fillHead, SITE } from './src/lib/page-html';
+import { gamePages } from './src/pages/game-pages';
 
 // Emits resized .webp variants for PNG/JPEG files in the build output. Runs
 // after ViteImageOptimizer has compressed the originals, so each .webp is
@@ -69,7 +71,6 @@ function emitWebpVariants(): Plugin {
 // Mirrors the visibility/slug/description filter used by the runtime post
 // loader so the feed and the rendered blog stay in sync.
 function generateRssFeed(): Plugin {
-  const SITE = 'https://lystic.dev';
   const escapeXml = (s: string): string =>
     s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
   const cdata = (s: string): string =>
@@ -160,22 +161,7 @@ ${itemsXml}
 // for every blog URL. React 19's metadata hoisting handles non-crawler
 // hydration on top of these.
 function generateBlogMetaPages(): Plugin {
-  const SITE = 'https://lystic.dev';
-  const SITE_NAME = 'lystic.dev';
   const SITE_DEFAULT_OG_IMAGE = '/og-image.png';
-
-  const escapeHtml = (s: string): string =>
-    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-
-  const replaceMetaContent = (
-    html: string,
-    key: 'name' | 'property',
-    attrVal: string,
-    newContent: string,
-  ): string => {
-    const re = new RegExp(`(<meta\\s+${key}="${attrVal}"[^>]*?content=")[^"]*(")`);
-    return html.replace(re, `$1${newContent}$2`);
-  };
 
   return {
     name: 'generate-blog-meta-pages',
@@ -218,44 +204,39 @@ function generateBlogMetaPages(): Plugin {
           if (!slug || !description) continue;
 
           const title: string = data.title ?? slug.replaceAll('-', ' ');
-          const fullTitle =
-            title === SITE_NAME || title.endsWith(` | ${SITE_NAME}`)
-              ? title
-              : `${title} | ${SITE_NAME}`;
-
-          const url = `${SITE}/blog/${slug}`;
-          const image: string | undefined = data.image;
-          const resolvedImage = image
-            ? image.startsWith('http')
-              ? image
-              : `${SITE}${image}`
-            : `${SITE}${SITE_DEFAULT_OG_IMAGE}`;
-
-          const fullTitleEsc = escapeHtml(fullTitle);
-          const descriptionEsc = escapeHtml(description);
-          const urlEsc = escapeHtml(url);
-          const imageEsc = escapeHtml(resolvedImage);
-
-          let html = baseHtml;
-          html = html.replace(/<title>[^<]*<\/title>/, `<title>${fullTitleEsc}</title>`);
-          html = replaceMetaContent(html, 'name', 'description', descriptionEsc);
-          html = replaceMetaContent(html, 'property', 'og:title', fullTitleEsc);
-          html = replaceMetaContent(html, 'property', 'og:description', descriptionEsc);
-          html = replaceMetaContent(html, 'property', 'og:type', 'article');
-          html = replaceMetaContent(html, 'property', 'og:image', imageEsc);
-          html = replaceMetaContent(html, 'name', 'twitter:title', fullTitleEsc);
-          html = replaceMetaContent(html, 'name', 'twitter:description', descriptionEsc);
-          html = replaceMetaContent(html, 'name', 'twitter:image', imageEsc);
-
-          const injection = `\n  <link rel="canonical" href="${urlEsc}" />\n  <meta property="og:url" content="${urlEsc}" />`;
-          html = html.replace(
-            /(<meta\s+name="twitter:image"[^>]*?\/>)/,
-            `$1${injection}`,
-          );
+          const image: string = data.image ?? SITE_DEFAULT_OG_IMAGE;
+          const html = fillHead(baseHtml, {
+            title,
+            description,
+            url: `${SITE}/blog/${slug}`,
+            image: image.startsWith('http') ? image : `${SITE}${image}`,
+            type: 'article',
+          });
 
           const slugDir = path.join(outDir, 'blog', slug);
           await fs.mkdir(slugDir, { recursive: true });
           await fs.writeFile(path.join(slugDir, 'index.html'), html);
+        }
+      },
+    },
+  };
+}
+
+// The same for the games that are pages of this site: dist/<game>/index.html.
+function generateGameMetaPages(): Plugin {
+  return {
+    name: 'generate-game-meta-pages',
+    apply: 'build',
+    closeBundle: {
+      order: 'post',
+      sequential: true,
+      async handler() {
+        const outDir = path.resolve(__dirname, 'dist');
+        const baseHtml = await fs.readFile(path.join(outDir, 'index.html'), 'utf8');
+        for (const game of Object.values(gamePages)) {
+          const dir = path.join(outDir, game.path);
+          await fs.mkdir(dir, { recursive: true });
+          await fs.writeFile(path.join(dir, 'index.html'), fillGameHead(baseHtml, game));
         }
       },
     },
@@ -290,6 +271,7 @@ export default defineConfig({
     emitWebpVariants(),
     generateRssFeed(),
     generateBlogMetaPages(),
+    generateGameMetaPages(),
   ],
   resolve: {
     alias: {

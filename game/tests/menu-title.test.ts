@@ -17,5 +17,7 @@ test('the title on the main menu shows the current name', () => {
 
 test('shared links and home screens show the current name', () => {
   expect(file('index.html'), command).toContain(`property="og:title" content="${GAME_NAME}"`);
+  const about = /<script type="application\/ld\+json">([^]*?)<\/script>/.exec(file('index.html'))![1]!;
+  expect(JSON.parse(about)).toMatchObject({ name: GAME_NAME });
   expect(JSON.parse(file('public/site.webmanifest')), command).toMatchObject({ name: GAME_NAME });
 });

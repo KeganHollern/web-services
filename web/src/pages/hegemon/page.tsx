@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { PageMeta } from "@/components/page-meta";
+import { gamePages } from "@/pages/game-pages";
 import "@/styles/poster.css";
 
 import { COUNTRY_GEOM_BY_ID } from "./data/scenario-2024";
@@ -555,8 +556,9 @@ export default function HegemonPage() {
   return (
     <div className="poster hegemon-root" data-defcon={state.defcon}>
       <PageMeta
-        title="Hegemon — modern grand strategy"
-        description="Real-time modern geopolitical & strategic warfare starting November 2024."
+        title={gamePages.hegemon.title}
+        description={gamePages.hegemon.description}
+        image={gamePages.hegemon.image}
       />
 
       {!inLobby && (

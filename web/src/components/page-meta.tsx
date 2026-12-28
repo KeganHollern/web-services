@@ -28,7 +28,8 @@ export function PageMeta({
 
     // Social crawlers don't resolve relative URLs, so build absolute ones.
     const origin = typeof window !== "undefined" ? window.location.origin : "";
-    const url = origin ? `${origin}${location.pathname}` : "";
+    // Without a slash at the end, like in the HTML the build makes.
+    const url = origin ? origin + location.pathname.replace(/(.)\/$/, "$1") : "";
     const resolvedImage = image
         ? image.startsWith("http")
             ? image

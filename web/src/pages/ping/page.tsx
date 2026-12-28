@@ -3,6 +3,7 @@ import { useNavigate } from "react-router";
 
 import { BackLink } from "@/components/back-link";
 import { PageMeta } from "@/components/page-meta";
+import { gamePages } from "@/pages/game-pages";
 import "@/styles/poster.css";
 
 import { loadHighscore } from "./game/highscore";
@@ -25,8 +26,9 @@ export default function PingPage() {
     return (
         <div className="poster ping" data-phase={phase}>
             <PageMeta
-                title="Ping — endless jumper"
-                description="A one button browser game. Bounce the ball between two shrinking paddles and stay off the floor."
+                title={gamePages.ping.title}
+                description={gamePages.ping.description}
+                image={gamePages.ping.image}
             />
             <BackLink to="/" className="ping-home">
                 Home
