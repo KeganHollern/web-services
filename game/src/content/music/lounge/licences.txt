@@ -1,0 +1,47 @@
+Where this music comes from and what its makers allow. Pages read and copied on December 26, 2026.
+The full licence texts are in ../exploration/ (cc0-1.0-legalcode.txt and cc-by-4.0-legalcode.txt).
+Cut and levelled with scripts/music/make-calm.mjs, which also has the exact cuts.
+
+===== https://archive.org/details/MusopenKickstarterRecordingsLossless =====
+
+Title: Musopen Kickstarter Recordings Lossless
+Creator: Aaron Dunn
+Uploader: Musopen's own account
+Published: 2012-08-08
+License: http://creativecommons.org/publicdomain/zero/1.0/  (CC0 1.0)
+Text on the page: "Public Domain classical music recorded from Musopen.org
+http://www.kickstarter.com/projects/Musopen/record-and-release-free-music-without-copyrights
+Project and website by: Aaron Dunn"
+
+Why the recordings are free: Aaron Dunn founded Musopen, which collected money in 2010 to have this
+music recorded and given away. He uploaded the recordings himself and marked them CC0.
+A volunteer's copy (https://archive.org/details/MusopenCollectionAsFlac) carries the Public Domain
+Mark instead. For the two Borodin pieces that copy was compared with this one: every sample is equal.
+
+----- mozart-minuet.ogg -----
+
+The piece: Wolfgang Amadeus Mozart died in 1791.
+The file: Musopen DVD (lossless).zip, "String Quartets/Mozart Quartet D Minor K421/... III. Minuetto.m4a"
+sha256 of the original: 14ca4a3985402785f8379abbba0daffb1d33703c454702473a4cd09fcbedc889
+Used: the middle part (trio) and the return of the minuet, to the end.
+
+===== https://archive.org/details/musopen-chopin =====
+
+Title: Musopen - The Complete Chopin Collection
+Creator: Aaron Dunn
+Uploader: Musopen's own account
+Published: 2015-01-29
+License: http://creativecommons.org/publicdomain/zero/1.0/  (CC0 1.0)
+Text on the page: "Musopen - The Complete Chopin Collection"
+
+Why the recording is free: the founder of Musopen, which paid for the recording, uploaded it himself
+and marked it CC0. IMSLP (imslp.org) names the players, gives "Palo Alto: Musopen" as publisher and
+says "Creative Commons Attribution 4.0" for the same recording. The credit line in index.ts names
+the players and Musopen, and says what was changed, so both are satisfied.
+
+----- chopin-waltz.ogg -----
+
+The piece: Frédéric Chopin died in 1849; the waltz was published in 1855.
+The file: "Waltz Op. 69 no. 1 in A flat major.m4a"
+sha256 of the original: 17d956c57e0aa586490d75bd0f989e36c8a82bed536656e0b40c1c782d8bc873
+Used: without the first repeat and the third theme.

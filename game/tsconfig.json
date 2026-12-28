@@ -1,0 +1,43 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "useDefineForClassFields": true,
+    "module": "ESNext",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "skipLibCheck": true,
+
+    /* Bundler mode */
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "moduleDetection": "force",
+    "noEmit": true,
+
+    /* Linting */
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "erasableSyntaxOnly": true,
+    "noFallthroughCasesInSwitch": true,
+    "noUncheckedSideEffectImports": true,
+
+    /* Path aliases (mirrored in vite.config.ts) */
+    "paths": {
+      "@core/*": ["./src/core/*"],
+      "@session/*": ["./src/session/*"],
+      "@lobby/*": ["./src/lobby/*"],
+      "@galaxy/*": ["./src/galaxy/*"],
+      "@battle/*": ["./src/battle/*"],
+      "@render/*": ["./src/render/*"],
+      "@ui/*": ["./src/ui/*"],
+      "@audio/*": ["./src/audio/*"],
+      "@input/*": ["./src/input/*"],
+      "@persistence/*": ["./src/persistence/*"],
+      "@net/*": ["./src/net/*"],
+      "@ai/*": ["./src/ai/*"],
+      "@assets/*": ["./src/assets/*"],
+      "@content/*": ["./src/content/*"]
+    }
+  },
+  "include": ["src"]
+}

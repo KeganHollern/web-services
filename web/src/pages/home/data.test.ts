@@ -2,14 +2,14 @@ import { existsSync, readFileSync } from "node:fs";
 
 import { describe, expect, it } from "vitest";
 
-import { cover, posts, projects, story, words } from "./data";
+import { cover, games, posts, projects, story, words } from "./data";
 
 describe("home page reflections", () => {
     const covers = new Set(posts.map((post) => cover(post.slug)));
 
     it("only reflects pictures that exist", () => {
         for (const slug of Object.values(story)) expect(covers).toContain(cover(slug));
-        for (const { art } of [...words, ...projects]) expect(covers.has(art) || existsSync(`public${art}`), art).toBe(true);
+        for (const { art } of [...words, ...games, ...projects]) expect(covers.has(art) || existsSync(`public${art}`), art).toBe(true);
     });
 
     it("never shows the same picture twice", () => {
@@ -18,7 +18,7 @@ describe("home page reflections", () => {
         for (const art of drawn) expect(existsSync(`public${art}`), art).toBe(true);
 
         const shown = [
-            ...[...words, ...projects].map(({ art }) => art),
+            ...[...words, ...games, ...projects].map(({ art }) => art),
             ...[...Object.values(story), ...posts.slice(0, 3).map((post) => post.slug)].map((slug) => cover(slug)),
             ...drawn,
         ];

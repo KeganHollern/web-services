@@ -1,0 +1,114 @@
+{
+  "schemaVersion": 1,
+  "name": "v0-battle-only",
+  "rngSeed": 3735928559,
+  "era": "armistice",
+  "battle": {
+    "encounterId": "v0-battle",
+    "battleSeed": 2882400001,
+    "participants": ["charter", "marshalate"],
+    "spawn": {
+      "kind": "explicit",
+      "ships": [
+        {
+          "factionId": "charter",
+          "shipInstanceId": "e-0",
+          "shipClass": "frigate",
+          "position": { "x": -50, "y": 0, "z": -100 },
+          "heading": { "x": 1, "y": 0, "z": 0 },
+          "hp": { "current": 80, "max": 80 }
+        },
+        {
+          "factionId": "charter",
+          "shipInstanceId": "e-1",
+          "shipClass": "frigate",
+          "position": { "x": -50, "y": 0, "z": -60 },
+          "heading": { "x": 1, "y": 0, "z": 0 },
+          "hp": { "current": 80, "max": 80 }
+        },
+        {
+          "factionId": "charter",
+          "shipInstanceId": "e-2",
+          "shipClass": "frigate",
+          "position": { "x": -50, "y": 0, "z": -20 },
+          "heading": { "x": 1, "y": 0, "z": 0 },
+          "hp": { "current": 80, "max": 80 }
+        },
+        {
+          "factionId": "charter",
+          "shipInstanceId": "e-3",
+          "shipClass": "frigate",
+          "position": { "x": -50, "y": 0, "z": 20 },
+          "heading": { "x": 1, "y": 0, "z": 0 },
+          "hp": { "current": 80, "max": 80 }
+        },
+        {
+          "factionId": "charter",
+          "shipInstanceId": "e-4",
+          "shipClass": "frigate",
+          "position": { "x": -50, "y": 0, "z": 60 },
+          "heading": { "x": 1, "y": 0, "z": 0 },
+          "hp": { "current": 80, "max": 80 }
+        },
+        {
+          "factionId": "charter",
+          "shipInstanceId": "e-5",
+          "shipClass": "frigate",
+          "position": { "x": -50, "y": 0, "z": 100 },
+          "heading": { "x": 1, "y": 0, "z": 0 },
+          "hp": { "current": 80, "max": 80 }
+        },
+        {
+          "factionId": "marshalate",
+          "shipInstanceId": "r-0",
+          "shipClass": "frigate",
+          "position": { "x": 50, "y": 0, "z": -100 },
+          "heading": { "x": -1, "y": 0, "z": 0 },
+          "hp": { "current": 75, "max": 80 }
+        },
+        {
+          "factionId": "marshalate",
+          "shipInstanceId": "r-1",
+          "shipClass": "frigate",
+          "position": { "x": 50, "y": 0, "z": -60 },
+          "heading": { "x": -1, "y": 0, "z": 0 },
+          "hp": { "current": 75, "max": 80 }
+        },
+        {
+          "factionId": "marshalate",
+          "shipInstanceId": "r-2",
+          "shipClass": "frigate",
+          "position": { "x": 50, "y": 0, "z": -20 },
+          "heading": { "x": -1, "y": 0, "z": 0 },
+          "hp": { "current": 75, "max": 80 }
+        },
+        {
+          "factionId": "marshalate",
+          "shipInstanceId": "r-3",
+          "shipClass": "frigate",
+          "position": { "x": 50, "y": 0, "z": 20 },
+          "heading": { "x": -1, "y": 0, "z": 0 },
+          "hp": { "current": 75, "max": 80 }
+        },
+        {
+          "factionId": "marshalate",
+          "shipInstanceId": "r-4",
+          "shipClass": "frigate",
+          "position": { "x": 50, "y": 0, "z": 60 },
+          "heading": { "x": -1, "y": 0, "z": 0 },
+          "hp": { "current": 75, "max": 80 }
+        },
+        {
+          "factionId": "marshalate",
+          "shipInstanceId": "r-5",
+          "shipClass": "frigate",
+          "position": { "x": 50, "y": 0, "z": 100 },
+          "heading": { "x": -1, "y": 0, "z": 0 },
+          "hp": { "current": 75, "max": 80 }
+        }
+      ]
+    }
+  },
+  "commandStream": [],
+  "ticks": 600
+}

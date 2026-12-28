@@ -1,0 +1,24 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "@core/*": ["../../src/core/*"],
+      "@session/*": ["../../src/session/*"],
+      "@lobby/*": ["../../src/lobby/*"],
+      "@galaxy/*": ["../../src/galaxy/*"],
+      "@battle/*": ["../../src/battle/*"],
+      "@render/*": ["../../src/render/*"],
+      "@ui/*": ["../../src/ui/*"],
+      "@audio/*": ["../../src/audio/*"],
+      "@input/*": ["../../src/input/*"],
+      "@persistence/*": ["../../src/persistence/*"],
+      "@net/*": ["../../src/net/*"],
+      "@ai/*": ["../../src/ai/*"],
+      "@assets/*": ["../../src/assets/*"],
+      "@content/*": ["../../src/content/*"]
+    },
+    "typeRoots": ["../../node_modules/@types", "../../node_modules/.pnpm/node_modules/@types"],
+    "types": ["node"]
+  },
+  "include": ["./*.ts", "../../src/vite-env.d.ts"]
+}

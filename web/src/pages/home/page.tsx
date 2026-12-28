@@ -7,7 +7,7 @@ import { useReading } from "@/hooks/use-reading";
 import { formatMonth } from "@/lib/dates";
 import "@/styles/poster.css";
 
-import { cover, posts, projects, socials, story, words } from "./data";
+import { cover, games, posts, projects, socials, story, words } from "./data";
 import { useReel } from "./use-reel";
 import "./home.css";
 
@@ -62,6 +62,16 @@ export default function HomePage() {
                         After that came years of modding, including a <a href="https://youtu.be/KUxwJuG81GY">battle royale for DayZ</a>.
                     </p>
                     <p data-art="/art/robots.webp">These days I write software for mobile robots.</p>
+                </section>
+
+                <section id="games" className="home-items" aria-labelledby="playing">
+                    <h2 id="playing">For fun I make games</h2>
+                    {games.map((game) => (
+                        <a key={game.name} className="poster-row" href={game.href} data-art={game.art}>
+                            <strong>{game.name}</strong>
+                            <span>{game.line}</span>
+                        </a>
+                    ))}
                 </section>
 
                 <section className="home-items" aria-labelledby="making">

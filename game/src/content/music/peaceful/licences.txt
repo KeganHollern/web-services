@@ -1,0 +1,80 @@
+Where this music comes from and what its makers allow. Pages read and copied on December 26, 2026.
+The full licence texts are in ../exploration/ (cc0-1.0-legalcode.txt and cc-by-4.0-legalcode.txt).
+Cut and levelled with scripts/music/make-calm.mjs, which also has the exact cuts.
+
+===== https://archive.org/details/MusopenKickstarterRecordingsLossless =====
+
+Title: Musopen Kickstarter Recordings Lossless
+Creator: Aaron Dunn
+Uploader: Musopen's own account
+Published: 2012-08-08
+License: http://creativecommons.org/publicdomain/zero/1.0/  (CC0 1.0)
+Text on the page: "Public Domain classical music recorded from Musopen.org
+http://www.kickstarter.com/projects/Musopen/record-and-release-free-music-without-copyrights
+Project and website by: Aaron Dunn"
+
+Why the recordings are free: Aaron Dunn founded Musopen, which collected money in 2010 to have this
+music recorded and given away. He uploaded the recordings himself and marked them CC0.
+A volunteer's copy (https://archive.org/details/MusopenCollectionAsFlac) carries the Public Domain
+Mark instead. For the two Borodin pieces that copy was compared with this one: every sample is equal.
+
+----- borodin-notturno.ogg -----
+
+The piece: Alexander Borodin died in 1887; the quartet was published in 1888.
+The file: Musopen DVD (lossless).zip, "String Quartets/Borodin String Quartet No 2/... III. Nocturne Andante.m4a". The file info names the orchestra of the same project; Musopen lists it under its string quartet.
+sha256 of the original: 1c31005cc9cfacc9a8662b3601537d712e678545dc3add066b5e248444a9ca2c
+Used: the first part, faded out on its closing chord.
+
+===== https://archive.org/details/musopen-chopin =====
+
+Title: Musopen - The Complete Chopin Collection
+Creator: Aaron Dunn
+Uploader: Musopen's own account
+Published: 2015-01-29
+License: http://creativecommons.org/publicdomain/zero/1.0/  (CC0 1.0)
+Text on the page: "Musopen - The Complete Chopin Collection"
+
+Why the recording is free: the founder of Musopen, which paid for the recording, uploaded it himself
+and marked it CC0. IMSLP (imslp.org) names the players, gives "Palo Alto: Musopen" as publisher and
+says "Creative Commons Attribution 4.0" for the same recording. The credit line in index.ts names
+the players and Musopen, and says what was changed, so both are satisfied.
+
+----- chopin-largo.ogg -----
+
+The piece: Frédéric Chopin died in 1849; the sonata was published in 1847.
+The file: "Sonata for Piano and Cello in G Minor, Op. 65 - III. Largo.m4a"
+sha256 of the original: 8fc437029f43fc2ee9510a983d58a9a74c87e259aa2619d7b0420ca5b25e6b12
+Used: the whole movement.
+
+===== https://kimikoishizaka.bandcamp.com/album/j-s-bach-open-goldberg-variations-bwv-988-piano =====
+
+"All tracks are provided without copyright (Creative Commons Zero). All uses permitted."
+The licence icon on the same page says "some rights reserved" and links to
+https://creativecommons.org/licenses/by/4.0/. The credit line in index.ts satisfies that too.
+
+===== https://opengoldbergvariations.org/ =====
+
+"The Open Goldberg Variations is a project by pianist Kimiko Ishizaka, and MuseScore.com, to create a
+public domain recording and score of J.S. Bach's masterpiece, Die Goldberg Variationen (BWV 988)."
+"Downloads are 'pay what you choose', and are free of copyright (all uses allowed)."
+
+===== https://archive.org/details/OpenGoldbergVariations =====
+
+The page the credits link to, because it names one licence only.
+License: https://creativecommons.org/publicdomain/zero/1.0/
+Its lossless file has the same checksum as the one used here.
+
+===== https://archive.org/details/cassetteur-open-goldberg-v1 =====
+
+Where the lossless file was downloaded. Uploaded by somebody else, so the permission rests on the
+performer's own pages above, not on this one.
+License: https://creativecommons.org/publicdomain/zero/1.0/
+"Kimiko Ishizaka's CC0 recording, the performer's own Bandcamp download, unchanged (FLAC 24-bit / 96 kHz)."
+Compared with the stream on the performer's page: same length, and the same sound in three places.
+
+----- bach-goldberg-13.ogg -----
+
+The piece: Johann Sebastian Bach died in 1750.
+The file: "14.flac" (Variatio 13 a 2 Clav.)
+sha256 of the original: 39a8552e8b3bfb50f8bf62e7e64e53415507b0de90173fd1a66dd9e772acce73
+Used: each half once, the second time it is played.
