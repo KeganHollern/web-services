@@ -156,40 +156,71 @@ export function splitAntimeridian(points: readonly GeoPoint[]): GeoPoint[][] {
   return segments;
 }
 
-/** Ray-casting point-in-ring check for [lon, lat][] ring. */
-export function pointInRing(lon: number, lat: number, ring: readonly (readonly [number, number])[]): boolean {
-  let inside = false;
-  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-    const xi = ring[i][0];
-    const yi = ring[i][1];
-    const xj = ring[j][0];
-    const yj = ring[j][1];
-    // Skip antimeridian wrap edges
-    if (Math.abs(xi - xj) > 180) continue;
-    const intersect = yi > lat !== yj > lat && lon < ((xj - xi) * (lat - yi)) / (yj - yi + 1e-12) + xi;
-    if (intersect) inside = !inside;
-  }
-  return inside;
+type MultiPolygon = readonly (readonly (readonly (readonly [number, number])[])[])[];
+
+/** The edges of one ring that pass through a band of latitude, as flat `[xi, yi, xj, yj, ...]` runs. */
+interface BandedRing {
+  readonly polygon: number;
+  readonly isHole: boolean;
+  readonly edges: number[];
 }
 
-/** Point-in-MultiPolygon check (outer ring inside && not in any hole ring). */
-export function pointInMultiPolygon(
-  lon: number,
-  lat: number,
-  polygons: readonly (readonly (readonly (readonly [number, number])[])[])[],
-): boolean {
-  for (const poly of polygons) {
-    if (poly.length === 0) continue;
-    if (pointInRing(lon, lat, poly[0])) {
-      let inHole = false;
-      for (let h = 1; h < poly.length; h++) {
-        if (pointInRing(lon, lat, poly[h])) {
-          inHole = true;
-          break;
+const BANDS_PER_DEG = 4;
+const bandsByShape = new WeakMap<MultiPolygon, Map<number, BandedRing[]>>();
+
+function sortIntoBands(polygons: MultiPolygon): Map<number, BandedRing[]> {
+  const bands = new Map<number, BandedRing[]>();
+  polygons.forEach((rings, polygon) => {
+    rings.forEach((ring, ringIndex) => {
+      const inBand = new Map<number, BandedRing>();
+      for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+        const [xi, yi] = ring[i];
+        const [xj, yj] = ring[j];
+        // Skip antimeridian wrap edges, and level ones, which a point can never be left or right of
+        if (Math.abs(xi - xj) > 180 || yi === yj) continue;
+        const last = Math.floor(Math.max(yi, yj) * BANDS_PER_DEG);
+        for (let band = Math.floor(Math.min(yi, yj) * BANDS_PER_DEG); band <= last; band++) {
+          let banded = inBand.get(band);
+          if (!banded) {
+            banded = { polygon, isHole: ringIndex > 0, edges: [] };
+            inBand.set(band, banded);
+            const list = bands.get(band);
+            if (list) list.push(banded);
+            else bands.set(band, [banded]);
+          }
+          banded.edges.push(xi, yi, xj, yj);
         }
       }
-      if (!inHole) return true;
-    }
+    });
+  });
+  return bands;
+}
+
+/**
+ * Point-in-MultiPolygon check (outer ring inside && not in any hole ring). Outlines have thousands of points, so they are
+ * sorted by latitude the first time, and only the edges level with the point are looked at. `polygons` must never change.
+ */
+export function pointInMultiPolygon(lon: number, lat: number, polygons: MultiPolygon): boolean {
+  let bands = bandsByShape.get(polygons);
+  if (!bands) {
+    bands = sortIntoBands(polygons);
+    bandsByShape.set(polygons, bands);
   }
-  return false;
+  const rings = bands.get(Math.floor(lat * BANDS_PER_DEG));
+  if (!rings) return false;
+  let inPolygon = -1;
+  for (const { polygon, isHole, edges } of rings) {
+    if (inPolygon >= 0 && polygon !== inPolygon) return true;
+    if (isHole && inPolygon < 0) continue;
+    let inside = false;
+    for (let k = 0; k < edges.length; k += 4) {
+      const yi = edges[k + 1];
+      const yj = edges[k + 3];
+      if (yi > lat === yj > lat) continue;
+      const xi = edges[k];
+      if (lon < ((edges[k + 2] - xi) * (lat - yi)) / (yj - yi + 1e-12) + xi) inside = !inside;
+    }
+    if (inside) inPolygon = isHole ? -1 : polygon;
+  }
+  return inPolygon >= 0;
 }

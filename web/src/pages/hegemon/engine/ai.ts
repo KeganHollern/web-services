@@ -31,6 +31,7 @@ import {
   snapToNearestOcean,
   snapToNearestPermittedLand,
 } from "./nav";
+import { withStableBorders } from "./stable-borders";
 import type {
   AIDoctrineArchetype,
   CityState,
@@ -46,7 +47,7 @@ import type {
   UnitState,
   UnitType,
 } from "./types";
-import { areAllied, findFallbackPath, isUnitDetectedBy } from "./warfare";
+import { areAllied, createDetector, findFallbackPath } from "./warfare";
 
 export interface ScheduledAICommand {
   actorId: NationId;
@@ -644,6 +645,7 @@ function evaluateOperationalWarfare(
   const enemyGround: UnitState[] = [];
   const enemyShips: UnitState[] = [];
   const detectedEnemyRadarsAndSams: UnitState[] = [];
+  const isDetected = createDetector(state, nation.id);
 
   for (const enemyId of enemies) {
     const fullWar = areAtFullWar(state, nation.id, enemyId);
@@ -665,11 +667,11 @@ function evaluateOperationalWarfare(
       }
       if (eu.type === "MECH_ARMOR" || eu.type === "SPEC_OPS") {
         enemyGround.push(eu);
-      } else if (eu.type === "CARRIER_GROUP" && isUnitDetectedBy(state, eu, nation.id)) {
+      } else if (eu.type === "CARRIER_GROUP" && isDetected(eu)) {
         enemyShips.push(eu);
       } else if (
         (eu.type === "OTH_RADAR" || eu.type === "SAM_ABM" || eu.type === "MISSILE_COMPLEX") &&
-        isUnitDetectedBy(state, eu, nation.id)
+        isDetected(eu)
       ) {
         detectedEnemyRadarsAndSams.push(eu);
       }
@@ -1480,7 +1482,8 @@ function evaluateOpportunisticDiplomacy(
   return null;
 }
 
-export function generateAICommandsForTick(state: GameState): ScheduledAICommand[] {
+/** Decides what every computer-run nation orders this tick, pausing after each nation that planned something. */
+export function* planAICommands(state: GameState): Generator<void, ScheduledAICommand[]> {
   const out: ScheduledAICommand[] = [];
   const sortedNationIds = Object.keys(state.nations).sort();
   const world = buildWorldIndex(state, sortedNationIds);
@@ -1492,9 +1495,7 @@ export function generateAICommandsForTick(state: GameState): ScheduledAICommand[
     const nation = state.nations[nationId];
     if (!nation || !nation.alive) continue;
 
-    const enemies = world.warsByNation.get(nationId) ?? [];
-    const inConflict = enemies.length > 0;
-    const inFullWar = (world.fullWarsByNation.get(nationId)?.length ?? 0) > 0;
+    const inConflict = (world.warsByNation.get(nationId)?.length ?? 0) > 0;
     const isOperationalTier = nation.isMajor || inConflict || hasNuclearArsenal(nation);
 
     // Hierarchical zero-lag scheduling:
@@ -1506,79 +1507,95 @@ export function generateAICommandsForTick(state: GameState): ScheduledAICommand[
       if ((idx + state.tick) % 32 !== 0) continue;
     }
 
-    const ownUnits = world.unitsByNation.get(nationId) ?? [];
-    const controlledCities = world.citiesByController.get(nationId) ?? [];
-    const coreCities = world.coreCitiesByCountry.get(nationId) ?? [];
-
-    // Macro / R&D / Production / DEFCON / Diplomacy evaluation (every 16 ticks for operational tier, every 32 for minors)
-    const runMacroThisTick = !isOperationalTier || ((idx + state.tick) % 16 === 0);
-
-    if (runMacroThisTick) {
-      const defconCmd = evaluateNuclearDefcon(state, nation);
-      if (defconCmd) {
-        out.push({ actorId: nationId, command: defconCmd });
-      }
-
-      const policyCmd = evaluateMacroPolicy(state, nation, inFullWar, coreCities);
-      if (policyCmd) {
-        out.push({ actorId: nationId, command: policyCmd });
-      }
-
-      const techCmd = selectNextTech(state, nation, enemies);
-      if (techCmd) {
-        out.push({ actorId: nationId, command: techCmd });
-      }
-
-      const prodCmd = selectProductionCommand(
-        state,
-        nation,
-        ownUnits,
-        controlledCities,
-        inConflict,
-      );
-      if (prodCmd) {
-        out.push({ actorId: nationId, command: prodCmd });
-      }
-
-      const diploCmd = evaluateOpportunisticDiplomacy(
-        state,
-        nation,
-        inConflict,
-        inFullWar,
-        coreCities,
-        world,
-      );
-      if (diploCmd) {
-        out.push({ actorId: nationId, command: diploCmd });
-      } else {
-        const tradeCmd = evaluateTradeDeals(state, nation);
-        if (tradeCmd) {
-          out.push({ actorId: nationId, command: tradeCmd });
-        }
-      }
-    } else if (!nation.activeResearch) {
-      // Keep R&D active immediately if a tech just completed
-      const techCmd = selectNextTech(state, nation, enemies);
-      if (techCmd) {
-        out.push({ actorId: nationId, command: techCmd });
-      }
-    }
-
-    // Operational combat, frontline maneuvers, cyber & saturation SEAD missile salvos (every 4 ticks)
-    if (inConflict) {
-      const warCmds = evaluateOperationalWarfare(
-        state,
-        nation,
-        ownUnits,
-        controlledCities,
-        enemies,
-        world,
-      );
-      for (const command of warCmds) {
-        out.push({ actorId: nationId, command });
-      }
-    }
+    withStableBorders(state, () => planNation(state, nation, idx, isOperationalTier, world, out));
+    yield;
   }
 
   return out;
+}
+
+function planNation(
+  state: GameState,
+  nation: NationState,
+  idx: number,
+  isOperationalTier: boolean,
+  world: WorldIndex,
+  out: ScheduledAICommand[],
+): void {
+  const nationId = nation.id;
+  const enemies = world.warsByNation.get(nationId) ?? [];
+  const inConflict = enemies.length > 0;
+  const inFullWar = (world.fullWarsByNation.get(nationId)?.length ?? 0) > 0;
+  const ownUnits = world.unitsByNation.get(nationId) ?? [];
+  const controlledCities = world.citiesByController.get(nationId) ?? [];
+  const coreCities = world.coreCitiesByCountry.get(nationId) ?? [];
+
+  // Macro / R&D / Production / DEFCON / Diplomacy evaluation (every 16 ticks for operational tier, every 32 for minors)
+  const runMacroThisTick = !isOperationalTier || ((idx + state.tick) % 16 === 0);
+
+  if (runMacroThisTick) {
+    const defconCmd = evaluateNuclearDefcon(state, nation);
+    if (defconCmd) {
+      out.push({ actorId: nationId, command: defconCmd });
+    }
+
+    const policyCmd = evaluateMacroPolicy(state, nation, inFullWar, coreCities);
+    if (policyCmd) {
+      out.push({ actorId: nationId, command: policyCmd });
+    }
+
+    const techCmd = selectNextTech(state, nation, enemies);
+    if (techCmd) {
+      out.push({ actorId: nationId, command: techCmd });
+    }
+
+    const prodCmd = selectProductionCommand(
+      state,
+      nation,
+      ownUnits,
+      controlledCities,
+      inConflict,
+    );
+    if (prodCmd) {
+      out.push({ actorId: nationId, command: prodCmd });
+    }
+
+    const diploCmd = evaluateOpportunisticDiplomacy(
+      state,
+      nation,
+      inConflict,
+      inFullWar,
+      coreCities,
+      world,
+    );
+    if (diploCmd) {
+      out.push({ actorId: nationId, command: diploCmd });
+    } else {
+      const tradeCmd = evaluateTradeDeals(state, nation);
+      if (tradeCmd) {
+        out.push({ actorId: nationId, command: tradeCmd });
+      }
+    }
+  } else if (!nation.activeResearch) {
+    // Keep R&D active immediately if a tech just completed
+    const techCmd = selectNextTech(state, nation, enemies);
+    if (techCmd) {
+      out.push({ actorId: nationId, command: techCmd });
+    }
+  }
+
+  // Operational combat, frontline maneuvers, cyber & saturation SEAD missile salvos (every 4 ticks)
+  if (inConflict) {
+    const warCmds = evaluateOperationalWarfare(
+      state,
+      nation,
+      ownUnits,
+      controlledCities,
+      enemies,
+      world,
+    );
+    for (const command of warCmds) {
+      out.push({ actorId: nationId, command });
+    }
+  }
 }

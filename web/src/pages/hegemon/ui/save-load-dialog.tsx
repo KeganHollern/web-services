@@ -20,6 +20,8 @@ export interface SaveLoadDialogProps {
   /** False in the lobby, where there is no campaign to save yet. */
   readonly canSave?: boolean;
   readonly onClose: () => void;
+  /** Called right before `state` is written, to finish anything still in progress. */
+  readonly onBeforeSave?: () => void;
   readonly onSaved: (slotName: string) => void;
   readonly onLoaded: (loaded: GameState) => void;
   readonly onSlotsChanged?: () => void;
@@ -30,6 +32,7 @@ export function SaveLoadDialog({
   state,
   canSave = true,
   onClose,
+  onBeforeSave,
   onSaved,
   onLoaded,
   onSlotsChanged,
@@ -133,6 +136,7 @@ export function SaveLoadDialog({
   };
 
   const handleSaveIntoSlot = (slotId: SaveSlotId, existing: SaveSlotMeta | null) => {
+    onBeforeSave?.();
     const chosenName = draftName.trim() || existing?.name || defaultSaveName(state);
     void runSlotAction(
       () => saveGameToSlot(state, slotId, chosenName),

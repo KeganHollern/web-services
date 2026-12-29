@@ -15,7 +15,7 @@ import {
   HOURS_PER_TICK,
   LocalLoopbackTransport,
   startCampaignForPlayer,
-  stepSimulation,
+  tickPieces,
 } from "./engine/simulation";
 import { hasSavedGame, migrateOldSaves } from "./engine/saves";
 import type {
@@ -29,7 +29,8 @@ import type {
   NationId,
   UnitId,
 } from "./engine/types";
-import { estimateInterceptProbability, isUnitDetectedBy } from "./engine/warfare";
+import { findWarWarning, type WarWarning } from "./engine/war-warning";
+import { createDetector, estimateInterceptProbability } from "./engine/warfare";
 import "./hegemon.css";
 import { Canvas2DMapRenderer } from "./renderer/canvas2d-renderer";
 import { attachMapInput } from "./renderer/input-controller";
@@ -42,6 +43,7 @@ import { SelectedUnitsPanel } from "./ui/selected-units-panel";
 import { MapLegend } from "./ui/map-legend";
 import { TopTelemetryBar, type SimSpeed } from "./ui/top-telemetry-bar";
 import { UnitActionBar } from "./ui/unit-action-bar";
+import { WarWarningDialog } from "./ui/war-warning-dialog";
 import { WorldWireTicker } from "./ui/world-wire-ticker";
 
 const TICKS_PER_SECOND: Record<SimSpeed, number> = {
@@ -49,6 +51,17 @@ const TICKS_PER_SECOND: Record<SimSpeed, number> = {
   2: 2.5,
   5: 6.0,
 };
+
+/** Milliseconds per frame for the tick in hand, and when the next one is already waiting. */
+const TICK_BUDGET_MS = 3;
+const LATE_TICK_BUDGET_MS = 9;
+
+/** A tick being worked on across frames, with what to compare against once it is complete. */
+interface TickInHand {
+  readonly state: GameState;
+  readonly work: Generator<void, void>;
+  readonly before: { readonly defcon: number; readonly events: number; readonly peaceDeals: number };
+}
 
 export default function HegemonPage() {
   const wrapRef = useRef<HTMLDivElement | null>(null);
@@ -104,6 +117,9 @@ export default function HegemonPage() {
   inLobbyRef.current = inLobby;
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
+  const [warWarning, setWarWarning] = useState<WarWarning | null>(null);
+  const warWarningRef = useRef(warWarning);
+  warWarningRef.current = warWarning;
   const speedRef = useRef(speed);
   speedRef.current = speed;
   const autoPauseRef = useRef(autoPauseEvents);
@@ -111,6 +127,8 @@ export default function HegemonPage() {
   const syncToTRef = useRef(synchronizeToT);
   syncToTRef.current = synchronizeToT;
   const autoPausedByPopupRef = useRef(false);
+  const tickInHandRef = useRef<TickInHand | null>(null);
+  const tickAccumulatorRef = useRef(0);
   const controlGroupsRef = useRef<Record<string, UnitId[]>>({});
 
   const updateHud = useCallback((patch: Partial<HudOverlayState>) => {
@@ -121,10 +139,43 @@ export default function HegemonPage() {
     });
   }, []);
 
-  const dispatchCommand = useCallback((command: GameCommand) => {
+  /** Works on the tick in hand for about `budgetMs`, and reacts to what it brought once it is complete. */
+  const workOnTick = useCallback((budgetMs: number) => {
+    const tick = tickInHandRef.current;
+    if (!tick) return;
+    const startMs = performance.now();
+    while (!tick.work.next().done) {
+      if (performance.now() - startMs >= budgetMs) return;
+    }
+    tickInHandRef.current = null;
+
+    const { state: st, before } = tick;
+    const pauseClock = () => {
+      pausedRef.current = true;
+      setPaused(true);
+      tickAccumulatorRef.current = 0;
+    };
+    if (st.defcon < before.defcon) {
+      playTacticalSfx("DEFCON");
+      if (st.defcon <= 2 && autoPauseRef.current) pauseClock();
+      setUiRevision((v) => v + 1);
+    }
+    if (st.activeEvents.length > before.events || st.pendingPeaceDeals.length > before.peaceDeals) {
+      playTacticalSfx("CRISIS");
+      if (autoPauseRef.current) {
+        autoPausedByPopupRef.current = true;
+        pauseClock();
+      }
+      setUiRevision((v) => v + 1);
+    }
+  }, []);
+  const finishTick = useCallback(() => workOnTick(Infinity), [workOnTick]);
+
+  const carryOutCommand = useCallback((command: GameCommand) => {
     const st = stateRef.current;
     const tr = transportRef.current;
     if (!st || !tr) return;
+    finishTick();
 
     if (command.type === "LAUNCH_STRIKE") {
       playTacticalSfx("LAUNCH");
@@ -159,7 +210,22 @@ export default function HegemonPage() {
     }
 
     setUiRevision((v) => v + 1);
-  }, []);
+  }, [finishTick]);
+
+  /** Carries out a player's order, but asks first if it would bring in enemies the player did not pick. */
+  const dispatchCommand = useCallback(
+    (command: GameCommand) => {
+      finishTick();
+      const warning = findWarWarning(stateRef.current!, command);
+      if (warning) {
+        playTacticalSfx("CRISIS");
+        setWarWarning(warning);
+      } else {
+        carryOutCommand(command);
+      }
+    },
+    [carryOutCommand, finishTick],
+  );
 
   const handleInspectNation = useCallback(
     (nationId: NationId, keepCurrentTab = false) => {
@@ -200,6 +266,8 @@ export default function HegemonPage() {
     (next: GameState) => {
       const nationId = next.playerNationId;
       stateRef.current = next;
+      tickInHandRef.current = null;
+      tickAccumulatorRef.current = 0;
       inLobbyRef.current = false;
       setInLobby(false);
       setDeployCityId(null);
@@ -274,8 +342,8 @@ export default function HegemonPage() {
     if (!wrap || !canvas) return;
 
     const renderer = new Canvas2DMapRenderer({
-      isUnitVisible: (st, unit) =>
-        inLobbyRef.current ? true : isUnitDetectedBy(st, unit, st.playerNationId),
+      createVisibilityCheck: (st) =>
+        inLobbyRef.current ? () => true : createDetector(st, st.playerNationId),
     });
     renderer.mount(canvas);
     rendererRef.current = renderer;
@@ -308,7 +376,6 @@ export default function HegemonPage() {
 
     let rafId = 0;
     let lastFrameMs = performance.now();
-    let tickAccumulator = 0;
     let frontlineHoursAcc = 0;
     let lastFrontlinePaintMs = 0;
     let lastUiSyncMs = 0;
@@ -318,75 +385,48 @@ export default function HegemonPage() {
       lastFrameMs = nowMs;
 
       const st = stateRef.current!;
-      if (!inLobbyRef.current && !pausedRef.current && dtSec > 0) {
-        const targetRate = TICKS_PER_SECOND[speedRef.current];
-        const frameTicks = Math.min(2.5, dtSec * targetRate);
+      if (!inLobbyRef.current && !pausedRef.current && !warWarningRef.current && dtSec > 0) {
+        // While ticks are running late the whole game slows down, so units never move further between two ticks
+        const pace = Math.min(1, 2 - tickAccumulatorRef.current);
+        const frameTicks = dtSec * TICKS_PER_SECOND[speedRef.current] * pace;
         const frameDtHours = frameTicks * HOURS_PER_TICK;
 
         // 1) Silky-smooth 60-144Hz continuous unit & missile motion EVERY frame!
         advanceContinuousFrame(st, frameDtHours, false);
 
-        // 2) Discrete 3-hour tactical/AI/daily ticks (frame-budgeted so multiple ticks NEVER pile up and stutter!)
-        tickAccumulator = Math.min(2.0, tickAccumulator + frameTicks);
-        let steps = 0;
-        let needsImmediateUiSync = false;
-        const simStepStartMs = performance.now();
-
-        while (tickAccumulator >= 1 && steps < 2) {
-          if (steps >= 1 && performance.now() - simStepStartMs > 4.5) {
-            break;
-          }
-          tickAccumulator -= 1;
-          steps += 1;
-
-          const prevEventCount = st.activeEvents.length;
-          const prevPeaceCount = st.pendingPeaceDeals.length;
-          const prevDefcon = st.defcon;
-
-          const cmds = transportRef.current!.drainForTick(st.tick + 1);
-          stepSimulation(st, cmds, true, true);
-
-          if (st.defcon < prevDefcon) {
-            playTacticalSfx("DEFCON");
-            needsImmediateUiSync = true;
-            if (st.defcon <= 2 && autoPauseRef.current) {
-              pausedRef.current = true;
-              setPaused(true);
-              tickAccumulator = 0;
-            }
-          }
-
-          if (st.activeEvents.length > prevEventCount || st.pendingPeaceDeals.length > prevPeaceCount) {
-            playTacticalSfx("CRISIS");
-            needsImmediateUiSync = true;
-            if (autoPauseRef.current) {
-              autoPausedByPopupRef.current = true;
-              pausedRef.current = true;
-              setPaused(true);
-              tickAccumulator = 0;
-              break;
-            }
-          }
+        // 2) The 3-hour ticks and the front painting take turns, so one frame never pays for both
+        tickAccumulatorRef.current += frameTicks;
+        if (!tickInHandRef.current && tickAccumulatorRef.current >= 1) {
+          tickAccumulatorRef.current -= 1;
+          tickInHandRef.current = {
+            state: st,
+            work: tickPieces(st, transportRef.current!.drainForTick(st.tick + 1), true, true),
+            before: {
+              defcon: st.defcon,
+              events: st.activeEvents.length,
+              peaceDeals: st.pendingPeaceDeals.length,
+            },
+          };
         }
-
-        // 3) Wall-clock capped ~7.5Hz visual frontline contour painting (runs only on non-tick frames so work never stacks!)
         frontlineHoursAcc += frameDtHours;
-        if (steps === 0 && frontlineHoursAcc >= 0.14 && nowMs - lastFrontlinePaintMs >= 135) {
+        const isPaintDue = frontlineHoursAcc >= 0.14 && nowMs - lastFrontlinePaintMs >= 135;
+        const isTickDue = tickInHandRef.current !== null;
+        if (isPaintDue) {
           stepFrontlinesAndSupply(st, frontlineHoursAcc, false);
           frontlineHoursAcc = 0;
           lastFrontlinePaintMs = nowMs;
+        } else {
+          workOnTick(tickAccumulatorRef.current >= 1 ? LATE_TICK_BUDGET_MS : TICK_BUDGET_MS);
         }
 
-        // 4) Staggered React HUD sync (avoids stacking React reconciliation onto simulation tick frames!)
+        // 3) Staggered React HUD sync, on a frame without other work when there is one in time
         const uiElapsedMs = nowMs - lastUiSyncMs;
-        if (
-          needsImmediateUiSync ||
-          (steps === 0 && uiElapsedMs > 240) ||
-          uiElapsedMs > 420
-        ) {
+        if ((!isPaintDue && !isTickDue && uiElapsedMs > 240) || uiElapsedMs > 420) {
           lastUiSyncMs = nowMs;
           setUiRevision((v) => v + 1);
         }
+      } else {
+        finishTick();
       }
 
       renderer.render(st, hudRef.current, nowMs);
@@ -402,7 +442,7 @@ export default function HegemonPage() {
       renderer.dispose();
       rendererRef.current = null;
     };
-  }, [dispatchCommand, handleInspectNation, updateHud]);
+  }, [dispatchCommand, finishTick, handleInspectNation, updateHud, workOnTick]);
 
   // Global tactical hotkeys (Space pause, Ctrl+1..9 / 1..9 control groups)
   useEffect(() => {
@@ -681,6 +721,15 @@ export default function HegemonPage() {
             />
 
             <EventDialog state={state} onCommand={dispatchCommand} />
+            <WarWarningDialog
+              state={state}
+              warning={warWarning}
+              onConfirm={({ command }) => {
+                setWarWarning(null);
+                carryOutCommand(command);
+              }}
+              onCancel={() => setWarWarning(null)}
+            />
           </>
         )}
 
@@ -689,6 +738,7 @@ export default function HegemonPage() {
           state={state}
           canSave={!inLobby}
           onClose={() => setSaveDialogMode(null)}
+          onBeforeSave={finishTick}
           onSaved={(name) => {
             playTacticalSfx("CLICK");
             setSrStatus(`Saved ${name}.`);

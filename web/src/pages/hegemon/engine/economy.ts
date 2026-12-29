@@ -33,6 +33,7 @@ import {
 import { computeTradeFlows, pruneTradeDeals } from "./trade";
 import { addRegionalSupportForUnitType, upgradeNationUnits } from "./warfare";
 import type {
+  CityState,
   CreditRating,
   GameCommand,
   GameState,
@@ -81,25 +82,50 @@ function getOccupiedRecruitShare(resistance: number): number {
   return resistance <= 0 ? 1 : 0.02 - 0.01 * (resistance / 100);
 }
 
-export function computeNationManpowerCapK(state: GameState, nation: NationState): number {
-  let corePopTotalM = 0;
-  let corePopHeldM = 0;
-  const cityPopByCountry: Record<NationId, number> = {};
+/** Who lives where and who already serves, summed once for the whole world. */
+interface PeopleIndex {
+  readonly cityPopByCountry: Map<NationId, number>;
+  readonly homePopHeld: Map<NationId, number>;
+  readonly citiesHeldAbroad: Map<NationId, CityState[]>;
+  readonly fieldedK: Map<NationId, number>;
+}
+
+function indexPeople(state: GameState): PeopleIndex {
+  const index: PeopleIndex = {
+    cityPopByCountry: new Map(),
+    homePopHeld: new Map(),
+    citiesHeldAbroad: new Map(),
+    fieldedK: new Map(),
+  };
+  const add = (sums: Map<NationId, number>, id: NationId, amount: number): void => {
+    sums.set(id, (sums.get(id) ?? 0) + amount);
+  };
   for (const city of Object.values(state.cities)) {
-    cityPopByCountry[city.countryId] = (cityPopByCountry[city.countryId] ?? 0) + city.popM;
-    if (city.countryId === nation.id) {
-      corePopTotalM += city.popM;
-      if (city.controllerId === nation.id) {
-        corePopHeldM += city.popM;
-      }
+    add(index.cityPopByCountry, city.countryId, city.popM);
+    if (city.controllerId === city.countryId) {
+      add(index.homePopHeld, city.countryId, city.popM);
+    } else {
+      const held = index.citiesHeldAbroad.get(city.controllerId);
+      if (held) held.push(city);
+      else index.citiesHeldAbroad.set(city.controllerId, [city]);
     }
   }
+  for (const u of Object.values(state.units)) {
+    const bp = UNIT_BLUEPRINTS[u.type];
+    if (!bp || u.hp <= 0 || u.isInsurgent) continue;
+    add(index.fieldedK, u.nationId, bp.manpowerK * clamp(u.hp / Math.max(1, u.maxHp), 0.25, 1));
+  }
+  return index;
+}
+
+export function computeNationManpowerCapK(state: GameState, nation: NationState, people = indexPeople(state)): number {
+  const corePopTotalM = people.cityPopByCountry.get(nation.id) ?? 0;
+  const corePopHeldM = people.homePopHeld.get(nation.id) ?? 0;
   let foreignPopM = 0;
-  for (const city of Object.values(state.cities)) {
-    if (city.countryId === nation.id || city.controllerId !== nation.id) continue;
+  for (const city of people.citiesHeldAbroad.get(nation.id) ?? []) {
     // A city stands for its share of the whole country's people, the same way home cities do.
     const countryPopM = state.nations[city.countryId]?.popM ?? city.popM;
-    const share = city.popM / Math.max(0.01, cityPopByCountry[city.countryId] ?? city.popM);
+    const share = city.popM / Math.max(0.01, people.cityPopByCountry.get(city.countryId) ?? city.popM);
     foreignPopM += countryPopM * share * getOccupiedRecruitShare(getSiteResistance(state, city));
   }
   const coreRatio = corePopTotalM > 0 ? clamp(corePopHeldM / corePopTotalM, 0.15, 1) : 1;
@@ -107,15 +133,7 @@ export function computeNationManpowerCapK(state: GameState, nation: NationState)
   const ratio = MOBILIZATION_POP_RATIO[nation.mobilizationTier] ?? 0.005;
   const totalMobilizableK = effectivePopM * 1000 * ratio;
 
-  let fieldedK = 0;
-  for (const u of Object.values(state.units)) {
-    if (u.nationId !== nation.id || u.hp <= 0 || u.isInsurgent) continue;
-    const bp = UNIT_BLUEPRINTS[u.type];
-    if (!bp) continue;
-    fieldedK += bp.manpowerK * clamp(u.hp / Math.max(1, u.maxHp), 0.25, 1);
-  }
-
-  return Math.max(8, Math.round(totalMobilizableK - fieldedK));
+  return Math.max(8, Math.round(totalMobilizableK - (people.fieldedK.get(nation.id) ?? 0)));
 }
 
 interface InternalMacroMetrics {
@@ -481,6 +499,7 @@ export function stepDailyEconomy(state: GameState): void {
 
   // Apply tech multipliers, reshoring bonus, and compute resourceDemand per nation
   const armyUseByNation = computeArmyUse(state);
+  const people = indexPeople(state);
   for (const nation of Object.values(state.nations)) {
     if (!nation.alive) {
       nation.gdpB = 0;
@@ -790,7 +809,7 @@ export function stepDailyEconomy(state: GameState): void {
     nation.approval = clamp(nation.approval + (targetApproval - nation.approval) * 0.06, 5, 96);
 
     // Posture-driven Manpower Pool mobilization (% of controlled population)
-    const targetCapK = computeNationManpowerCapK(state, nation);
+    const targetCapK = computeNationManpowerCapK(state, nation, people);
     nation.manpowerCapK = targetCapK;
     if (nation.manpowerPoolK < targetCapK) {
       const gap = targetCapK - nation.manpowerPoolK;

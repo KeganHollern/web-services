@@ -8,6 +8,7 @@ import {
   pointInMultiPolygon,
   slerpGeo,
 } from "./geo";
+import { getStableStretch, type StableStretch } from "./stable-borders";
 import { quoteTradeDeal } from "./trade";
 import type {
   CeasefireTerms,
@@ -374,7 +375,101 @@ function stitchContiguousBorderPolylines(
   return chains;
 }
 
+/** A fixed place, with everything about it that never changes already looked up. */
+interface FixedSpot {
+  readonly pt: GeoPoint;
+  /** The country it lies in before anyone conquered anything, or `undefined` when that is not known yet */
+  readonly countryId: NationId | null | undefined;
+  readonly insideOf: readonly NationId[];
+}
+
+export interface BorderStretch {
+  readonly start: GeoPoint;
+  readonly end: GeoPoint;
+  /** A spot on either side, `offsetKm` away from the border */
+  readonly sides: readonly [FixedSpot, FixedSpot];
+}
+
+const borderStretchCache = new Map<string, BorderStretch[][]>();
+
+/**
+ * The pre-war border of two countries cut into stretches, with a spot on either side of each. Long stretches are cut to
+ * about 20 km when `isFine`.
+ */
+export function getBorderStretches(
+  countryA: NationId,
+  countryB: NationId,
+  offsetKm: number,
+  isFine: boolean,
+): readonly (readonly BorderStretch[])[] {
+  const pairKey = countryA < countryB ? `${countryA}|${countryB}` : `${countryB}|${countryA}`;
+  const key = `${pairKey}|${offsetKm}|${isFine}`;
+  let cached = borderStretchCache.get(key);
+  if (!cached) {
+    cached = getMutualBorderChains(countryA, countryB).map((chain) => cutIntoStretches(chain, offsetKm, isFine));
+    borderStretchCache.set(key, cached);
+  }
+  return cached;
+}
+
+function cutIntoStretches(chain: readonly GeoPoint[], offsetKm: number, isFine: boolean): BorderStretch[] {
+  const out: BorderStretch[] = [];
+  for (let i = 0; i < chain.length - 1; i++) {
+    const segStart = chain[i];
+    const segEnd = chain[i + 1];
+    const segKm = haversineKm(segStart, segEnd);
+    const count = isFine && segKm > 22 ? Math.min(16, Math.ceil(segKm / 20)) : 1;
+    for (let s = 0; s < count; s++) {
+      const start = s === 0 ? segStart : slerpGeo(segStart, segEnd, s / count);
+      const end = s + 1 === count ? segEnd : slerpGeo(segStart, segEnd, (s + 1) / count);
+      const mid: GeoPoint = { lon: 0.5 * (start.lon + end.lon), lat: 0.5 * (start.lat + end.lat) };
+      const perp = (haversineKm(start, end) > 0.2 ? bearingRad(start, end) : 0) + Math.PI / 2;
+      out.push({
+        start,
+        end,
+        sides: [
+          describeSpot(destinationGeo(mid, perp, offsetKm)),
+          describeSpot(destinationGeo(mid, perp + Math.PI, offsetKm)),
+        ],
+      });
+    }
+  }
+  return out;
+}
+
+function describeSpot(pt: GeoPoint): FixedSpot {
+  const insideOf: NationId[] = [];
+  for (const { id, bbox, polygons } of WORLD_COUNTRIES) {
+    if (pt.lon < bbox[0] || pt.lon > bbox[2] || pt.lat < bbox[1] || pt.lat > bbox[3]) continue;
+    if (pointInMultiPolygon(pt.lon, pt.lat, polygons)) insideOf.push(id);
+  }
+  return { pt, countryId: registeredCountryLookup?.(pt), insideOf };
+}
+
+/** North, south, east and west ends of a ring, or null when it crosses the date line. */
+const ringBounds = new WeakMap<readonly GeoPoint[], readonly [number, number, number, number] | null>();
+
+function isOutsideRingBounds(lon: number, lat: number, ring: readonly GeoPoint[]): boolean {
+  let bounds = ringBounds.get(ring);
+  if (bounds === undefined) {
+    let north = -Infinity;
+    let south = Infinity;
+    let east = -Infinity;
+    let west = Infinity;
+    for (const p of ring) {
+      if (p.lat > north) north = p.lat;
+      if (p.lat < south) south = p.lat;
+      if (p.lon > east) east = p.lon;
+      if (p.lon < west) west = p.lon;
+    }
+    bounds = east - west > 180 ? null : [north, south, east, west];
+    ringBounds.set(ring, bounds);
+  }
+  return bounds !== null && (lat > bounds[0] || lat < bounds[1] || lon > bounds[2] || lon < bounds[3]);
+}
+
 function isPointInGeoPolygonRing(lon: number, lat: number, ring: readonly GeoPoint[]): boolean {
+  if (isOutsideRingBounds(lon, lat, ring)) return false;
   let inside = false;
   for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
     const xi = ring[i].lon;
@@ -395,8 +490,8 @@ function isPointInGeoPolygonRing(lon: number, lat: number, ring: readonly GeoPoi
  * first so smooth Marching-Squares frontlines and international borders meet at exact 0-gap junctions
  * with zero blocky raster staircase slivers along old borders!
  */
-export function resolveContourAwareHostAtPoint(state: GameState, pt: GeoPoint): NationId | null {
-  const rawHost = resolveLandHostAtPoint(state, pt);
+export function resolveContourAwareHostAtPoint(state: GameState, pt: GeoPoint, spot?: FixedSpot): NationId | null {
+  const rawHost = resolveLandHostAtPoint(state, pt, spot?.countryId);
   if (!rawHost) return null;
 
   for (const grid of Object.values(state.occupationGrids)) {
@@ -410,9 +505,10 @@ export function resolveContourAwareHostAtPoint(state: GameState, pt: GeoPoint): 
       continue;
     }
     const geomHost = COUNTRY_GEOM_BY_ID[grid.countryId];
-    if (!geomHost || !pointInMultiPolygon(pt.lon, pt.lat, geomHost.polygons)) {
-      continue;
-    }
+    const isInside = spot
+      ? spot.insideOf.includes(grid.countryId)
+      : geomHost && pointInMultiPolygon(pt.lon, pt.lat, geomHost.polygons);
+    if (!isInside) continue;
     for (const snap of grid.cachedContours) {
       for (const ring of snap.polygons) {
         if (ring.length >= 3 && isPointInGeoPolygonRing(pt.lon, pt.lat, ring)) {
@@ -426,6 +522,16 @@ export function resolveContourAwareHostAtPoint(state: GameState, pt: GeoPoint): 
   }
   return rawHost;
 }
+
+/** `resolveContourAwareHostAtPoint` for both sides of a stretch of border. */
+export function resolveBorderHosts(state: GameState, stretch: BorderStretch): [NationId | null, NationId | null] {
+  const [left, right] = stretch.sides;
+  return [
+    resolveContourAwareHostAtPoint(state, left.pt, left),
+    resolveContourAwareHostAtPoint(state, right.pt, right),
+  ];
+}
+
 /**
  * Detects if `clickGeo` is within `maxSnapKm` of a LIVE effective border between `actorId`'s
  * unified controlled/occupied empire (homeland + annexed/occupied territories + puppets, or a
@@ -899,6 +1005,17 @@ const CORE_CITY_IDS_BY_COUNTRY: Readonly<Record<NationId, readonly string[]>> = 
  * (using pre-indexed `CORE_CITY_IDS_BY_COUNTRY`, zero `Object.values` allocations!).
  */
 export function getBaseTerritorySovereign(state: GameState, countryId: NationId): NationId {
+  const known = getStretchAnswers(state)?.sovereigns;
+  if (!known) return findBaseTerritorySovereign(state, countryId);
+  let sovereign = known.get(countryId);
+  if (sovereign === undefined) {
+    sovereign = findBaseTerritorySovereign(state, countryId);
+    known.set(countryId, sovereign);
+  }
+  return sovereign;
+}
+
+function findBaseTerritorySovereign(state: GameState, countryId: NationId): NationId {
   const nation = state.nations[countryId];
   if (!nation) return countryId;
 
@@ -1035,7 +1152,31 @@ function computeEmpireTopologySig(state: GameState): number {
   return h;
 }
 
+/** What was worked out about borders during the current stable stretch. */
+interface StretchAnswers {
+  readonly stretch: StableStretch;
+  topology?: EmpireTopologyCache;
+  readonly liveChains: Map<string, GeoPoint[][]>;
+  readonly sovereigns: Map<NationId, NationId>;
+}
+
+let stretchAnswers: StretchAnswers | null = null;
+
+function getStretchAnswers(state: GameState): StretchAnswers | null {
+  const stretch = getStableStretch(state);
+  if (!stretch) return null;
+  if (stretchAnswers?.stretch !== stretch) stretchAnswers = { stretch, liveChains: new Map(), sovereigns: new Map() };
+  return stretchAnswers;
+}
+
 function getEmpireTopologyCache(state: GameState): EmpireTopologyCache {
+  const answers = getStretchAnswers(state);
+  if (!answers) return findEmpireTopology(state);
+  answers.topology ??= findEmpireTopology(state);
+  return answers.topology;
+}
+
+function findEmpireTopology(state: GameState): EmpireTopologyCache {
   const sig = computeEmpireTopologySig(state);
   const existing = empireTopologyCacheMap.get(state);
   if (existing && existing.sig === sig) {
@@ -1161,8 +1302,12 @@ export function computeLiveBilateralBorderChains(
       lat: 0.5 * (p0.lat + p1.lat),
     };
     const perp = (haversineKm(p0, p1) > 0.2 ? bearingRad(p0, p1) : 0) + Math.PI / 2;
-    const c1 = resolveContourAwareHostAtPoint(state, destinationGeo(mid, perp, 12));
-    const c2 = resolveContourAwareHostAtPoint(state, destinationGeo(mid, perp + Math.PI, 12));
+    return areOnSidesAB(
+      resolveContourAwareHostAtPoint(state, destinationGeo(mid, perp, 12)),
+      resolveContourAwareHostAtPoint(state, destinationGeo(mid, perp + Math.PI, 12)),
+    );
+  };
+  const areOnSidesAB = (c1: NationId | null, c2: NationId | null): boolean => {
     if (!c1 || !c2 || c1 === c2) return false;
     return (isSideA(c1) && isSideB(c2)) || (isSideA(c2) && isSideB(c1));
   };
@@ -1264,25 +1409,16 @@ export function computeLiveBilateralBorderChains(
         continue;
       }
 
-      for (const ch of chains) {
+      for (const stretches of getBorderStretches(polyA, nbId, 12, true)) {
         let activeSub: GeoPoint[] = [];
-        for (let i = 0; i < ch.length - 1; i++) {
-          const segStart = ch[i];
-          const segEnd = ch[i + 1];
-          const segKm = haversineKm(segStart, segEnd);
-          const subCount = segKm > 22 ? Math.min(16, Math.ceil(segKm / 20)) : 1;
-          for (let s = 0; s < subCount; s++) {
-            const p0 = s === 0 ? segStart : slerpGeo(segStart, segEnd, s / subCount);
-            const p1 = s + 1 === subCount ? segEnd : slerpGeo(segStart, segEnd, (s + 1) / subCount);
-            if (isSegmentBetweenAB(p0, p1)) {
-              if (activeSub.length === 0) activeSub.push({ lon: p0.lon, lat: p0.lat });
-              activeSub.push({ lon: p1.lon, lat: p1.lat });
-            } else if (activeSub.length >= 2) {
-              out.push(activeSub);
-              activeSub = [];
-            } else {
-              activeSub = [];
-            }
+        for (const stretch of stretches) {
+          const { start, end } = stretch;
+          if (areOnSidesAB(...resolveBorderHosts(state, stretch))) {
+            if (activeSub.length === 0) activeSub.push({ lon: start.lon, lat: start.lat });
+            activeSub.push({ lon: end.lon, lat: end.lat });
+          } else {
+            if (activeSub.length >= 2) out.push(activeSub);
+            activeSub = [];
           }
         }
         if (activeSub.length >= 2) {
@@ -1365,15 +1501,9 @@ export function getNationDynamicNeighbors(state: GameState, nationId: NationId):
         }
         continue;
       }
-      for (const ch of chains) {
-        for (let i = 0; i < ch.length - 1; i++) {
-          const mid: GeoPoint = {
-            lon: 0.5 * (ch[i].lon + ch[i + 1].lon),
-            lat: 0.5 * (ch[i].lat + ch[i + 1].lat),
-          };
-          const perp = (haversineKm(ch[i], ch[i + 1]) > 0.2 ? bearingRad(ch[i], ch[i + 1]) : 0) + Math.PI / 2;
-          const c1 = resolveContourAwareHostAtPoint(state, destinationGeo(mid, perp, 12));
-          const c2 = resolveContourAwareHostAtPoint(state, destinationGeo(mid, perp + Math.PI, 12));
+      for (const stretches of getBorderStretches(polyCid, nbPoly, 12, false)) {
+        for (const stretch of stretches) {
+          const [c1, c2] = resolveBorderHosts(state, stretch);
           if (!c1 || !c2) continue;
           const s1 = getBaseTerritorySovereign(state, c1);
           const s2 = getBaseTerritorySovereign(state, c2);
@@ -1604,7 +1734,13 @@ export function getStaticBorderConflictChains(
   b: NationId,
 ): GeoPoint[][] {
   if (!areInHostilities(state, a, b)) {
-    return computeLiveBilateralBorderChains(state, a, b);
+    const answers = getStretchAnswers(state);
+    const key = `${a}|${b}`;
+    const known = answers?.liveChains.get(key);
+    if (known) return known;
+    const chains = computeLiveBilateralBorderChains(state, a, b);
+    answers?.liveChains.set(key, chains);
+    return chains;
   }
 
   const eAB = state.nations[a]?.relations[b];
@@ -1645,17 +1781,25 @@ export function isPointInPreHostilitiesOccupiedZone(
   return false;
 }
 
-let registeredLandOwnerResolver: ((state: GameState, pt: GeoPoint) => NationId | null) | null = null;
+type LandOwnerResolver = (state: GameState, pt: GeoPoint, countryId?: NationId | null) => NationId | null;
+type CountryLookup = (pt: GeoPoint) => NationId | null;
 
-export function registerEffectiveLandOwnerResolver(
-  fn: (state: GameState, pt: GeoPoint) => NationId | null,
-): void {
-  registeredLandOwnerResolver = fn;
+let registeredLandOwnerResolver: LandOwnerResolver | null = null;
+let registeredCountryLookup: CountryLookup | null = null;
+
+export function registerLandLookups(resolveOwner: LandOwnerResolver, findCountry: CountryLookup): void {
+  registeredLandOwnerResolver = resolveOwner;
+  registeredCountryLookup = findCountry;
 }
 
-export function resolveLandHostAtPoint(state: GameState, pt: GeoPoint): NationId | null {
+/** Who holds the land at `pt`. Pass the country it lies in as `countryId` when that is already known. */
+export function resolveLandHostAtPoint(
+  state: GameState,
+  pt: GeoPoint,
+  countryId?: NationId | null,
+): NationId | null {
   if (registeredLandOwnerResolver) {
-    return registeredLandOwnerResolver(state, pt);
+    return registeredLandOwnerResolver(state, pt, countryId);
   }
   // Fallback standalone polygon lookup if nav.ts has not registered yet
   for (let i = 0; i < WORLD_COUNTRIES.length; i++) {
@@ -2290,23 +2434,31 @@ export function computeOccupiedTerritoryShare(
   return clamp(Math.max(vpShare, effectiveLand) * 0.65 + (0.5 * vpShare + 0.5 * effectiveLand) * 0.35, 0, 1);
 }
 
+/** Fighting strength of every nation's units, for `computeCeasefireMilitaryPower`. */
+export function sumUnitPower(state: GameState): ReadonlyMap<NationId, number> {
+  const unitPowerByNation = new Map<NationId, number>();
+  for (const u of Object.values(state.units)) {
+    if (u.hp <= 0 || u.isInsurgent) continue;
+    const bp = UNIT_BLUEPRINTS[u.type];
+    if (!bp) continue;
+    const hpScale = 0.4 + 0.6 * clamp(u.hp / Math.max(1, u.maxHp), 0, 1);
+    const power = (bp.costMilIC * 1.8 + (bp.attack + bp.defense) * 0.5) * hpScale;
+    unitPowerByNation.set(u.nationId, (unitPowerByNation.get(u.nationId) ?? 0) + power);
+  }
+  return unitPowerByNation;
+}
+
 export function computeCeasefireMilitaryPower(
   state: GameState,
   nationId: NationId,
   againstEnemyId?: NationId,
+  unitPowerByNation = sumUnitPower(state),
 ): number {
   const nation = state.nations[nationId];
   if (!nation?.alive) return 1;
 
   const singleNationPower = (nat: NationState): number => {
-    let unitPower = 0;
-    for (const u of Object.values(state.units)) {
-      if (u.nationId !== nat.id || u.hp <= 0 || u.isInsurgent) continue;
-      const bp = UNIT_BLUEPRINTS[u.type];
-      if (!bp) continue;
-      const hpScale = 0.4 + 0.6 * clamp(u.hp / Math.max(1, u.maxHp), 0, 1);
-      unitPower += (bp.costMilIC * 1.8 + (bp.attack + bp.defense) * 0.5) * hpScale;
-    }
+    const unitPower = unitPowerByNation.get(nat.id) ?? 0;
     const reg = nat.regional;
     const regPower = reg
       ? reg.DRONES * 12 + reg.PLANES * 22 + reg.AIR_DEFENSE * 18 + reg.SRBM * 24

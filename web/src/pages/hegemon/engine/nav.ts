@@ -14,10 +14,12 @@ import {
   getBaseTerritorySovereign,
   isFormalAlly,
   isTerritoryControlledByEmpire,
-  registerEffectiveLandOwnerResolver,
+  registerLandLookups,
 } from "./conflict";
 import { clamp, clampLat, haversineKm, normalizeLon, pointInMultiPolygon, slerpGeo } from "./geo";
-import type { GameState, GeoPoint, NationId } from "./types";
+import { LandReach } from "./land-reach";
+import { getStableStretch, StretchArrays, withStableBorders, type StableStretch } from "./stable-borders";
+import type { GameState, GeoPoint, NationId, SerializedOccupationGrid } from "./types";
 
 const GRID_STEP_DEG = 0.5;
 const MIN_LAT = -65;
@@ -49,20 +51,18 @@ interface NavGridData {
   readonly boundaryCandidates: ReadonlyArray<readonly number[]>;
   /** Precomputed cos(lat) per row for zero-trig A* neighbor stepping */
   readonly cosLatByRow: Float32Array;
+  /** 1 if at least one of the 8 cells around this one can be sailed: only there can units board or land */
+  readonly isBesideWater: Uint8Array;
   readonly coastalNations: ReadonlySet<NationId>;
 }
 
 let cachedGrid: NavGridData | null = null;
 
-// Reusable zero-allocation A* & cell-permission scratch buffers with stamp generation counters
+// Reusable zero-allocation A* scratch buffers with a stamp generation counter
 const astarGScore = new Float32Array(TOTAL_CELLS);
 const astarCameFrom = new Int32Array(TOTAL_CELLS);
 const astarStateStamp = new Uint32Array(TOTAL_CELLS); // stores (runStamp << 1) | isClosed
 let astarRunCounter = 1;
-
-const permCacheStamp = new Uint32Array(TOTAL_CELLS);
-const permCacheValue = new Uint8Array(TOTAL_CELLS);
-let permCacheCounter = 1;
 
 function lonToCol(lon: number): number {
   const norm = normalizeLon(lon);
@@ -343,6 +343,18 @@ function buildNavGrid(): NavGridData {
     }
   }
 
+  const isBesideWater = new Uint8Array(total);
+  for (let r = 1; r < ROWS - 1; r++) {
+    for (let col = 0; col < COLS; col++) {
+      if (oceanPassable[r * COLS + col] === 0) continue;
+      for (let dr = -1; dr <= 1; dr++) {
+        for (let dc = -1; dc <= 1; dc++) {
+          if (dr !== 0 || dc !== 0) isBesideWater[cellIdx(col + dc, r + dr)] = 1;
+        }
+      }
+    }
+  }
+
   // Precompute a guaranteed polygon-interior anchor point for every country (including microstates/islands)
   const countryAnchorPoint: GeoPoint[] = new Array(WORLD_COUNTRIES.length);
   for (let ci = 0; ci < WORLD_COUNTRIES.length; ci++) {
@@ -396,6 +408,7 @@ function buildNavGrid(): NavGridData {
     borderLinesByCell,
     boundaryCandidates,
     cosLatByRow,
+    isBesideWater,
     coastalNations: coastal,
   };
 
@@ -723,6 +736,124 @@ export function getCountryAtPoint(pos: GeoPoint): NationId | null {
   return null;
 }
 
+/** Who holds the land of one contested country, cell by cell. Filled in as cells are asked about. */
+interface GridHolders {
+  readonly grid: SerializedOccupationGrid;
+  readonly rivalIds: readonly NationId[];
+  readonly rivalWeights: ReadonlyArray<readonly number[]>;
+  /** Only kept while borders are stable */
+  readonly holderByCell: Array<NationId | null | undefined> | null;
+}
+
+/** What one country's land units may do, by rule rather than by place. A string names the foe whose border strip decides. */
+interface LandRules {
+  /** By base country: `null` when only the holder of the spot matters */
+  readonly stripFoe: Map<NationId, NationId | null>;
+  /** By holder of the spot */
+  readonly entry: Map<NationId, boolean | NationId>;
+  /** By country index: the answer for all of its cells, or `null` when they differ */
+  readonly wholeCountry: Array<boolean | null | undefined>;
+  /** By cell, for countries where the answer differs from place to place: 0 when not asked yet, else 1 or 2 for yes */
+  readonly cellEntry: Uint8Array;
+  readonly crossings: Map<NationId, Map<NationId, boolean | null>>;
+  readonly coastSpots: Map<string, Map<number, CoastPortPair | null>>;
+  reach?: LandReach;
+}
+
+interface LandMemory {
+  readonly stretch: StableStretch;
+  readonly holdersByCountry: Map<NationId, GridHolders>;
+  readonly rulesByActor: Map<NationId, LandRules>;
+  /** Who holds the middle of each cell: 0 when not asked yet, else the position in `holderIds` plus one */
+  readonly holderByCell: Int16Array;
+  readonly holderIds: Array<NationId | null>;
+}
+
+let landMemory: LandMemory | null = null;
+const cellHolders = new StretchArrays(() => new Int16Array(TOTAL_CELLS));
+const cellEntries = new StretchArrays(() => new Uint8Array(TOTAL_CELLS));
+const cellAreas = new StretchArrays(() => new Uint16Array(TOTAL_CELLS));
+
+/** Answers about land kept for the current stable stretch, or null outside of one. */
+function getLandMemory(state: GameState): LandMemory | null {
+  const stretch = getStableStretch(state);
+  if (!stretch) return null;
+  if (landMemory?.stretch !== stretch) {
+    landMemory = {
+      stretch,
+      holdersByCountry: new Map(),
+      rulesByActor: new Map(),
+      holderByCell: cellHolders.borrow(stretch),
+      holderIds: [],
+    };
+  }
+  return landMemory;
+}
+
+function getLandRules(state: GameState, actorId: NationId): LandRules | null {
+  const memory = getLandMemory(state);
+  if (!memory) return null;
+  let rules = memory.rulesByActor.get(actorId);
+  if (!rules) {
+    rules = {
+      stripFoe: new Map(),
+      entry: new Map(),
+      wholeCountry: [],
+      cellEntry: cellEntries.borrow(memory.stretch),
+      crossings: new Map(),
+      coastSpots: new Map(),
+    };
+    memory.rulesByActor.set(actorId, rules);
+  }
+  return rules;
+}
+
+function remember<K, V>(answers: Map<K, V> | undefined, key: K, work: () => V): V {
+  if (!answers) return work();
+  let answer = answers.get(key);
+  if (answer === undefined) {
+    answer = work();
+    answers.set(key, answer);
+  }
+  return answer;
+}
+
+function describeGridHolders(
+  state: GameState,
+  grid: SerializedOccupationGrid,
+  baseCid: NationId,
+  isKept: boolean,
+): GridHolders {
+  const rivalIds = grid.factions.filter((id) => id !== baseCid && state.nations[id]?.alive !== false);
+  return {
+    grid,
+    rivalIds,
+    rivalWeights: rivalIds.map((id) => grid.weights[id] ?? []),
+    holderByCell: isKept ? new Array(grid.width * grid.height) : null,
+  };
+}
+
+/** Holder of one cell of a contested country, or null when nobody clearly holds it. */
+function findGridHolder(state: GameState, holders: GridHolders, baseCid: NationId, idx: number): NationId | null {
+  const known = holders.holderByCell?.[idx];
+  if (known !== undefined) return known;
+  let holder: NationId | null = null;
+  if (holders.grid.landMask[idx] === 1) {
+    let best = baseCid;
+    let bestWeight = state.nations[baseCid]?.alive === false ? -1 : (holders.grid.weights[baseCid]?.[idx] ?? 0);
+    for (let i = 0; i < holders.rivalWeights.length; i++) {
+      const w = holders.rivalWeights[i][idx] ?? 0;
+      if (w > bestWeight) {
+        bestWeight = w;
+        best = holders.rivalIds[i];
+      }
+    }
+    if (bestWeight > 0.05) holder = best;
+  }
+  if (holders.holderByCell) holders.holderByCell[idx] = holder;
+  return holder;
+}
+
 /**
  * Resolves the de-facto sovereign controller of a specific land point `pt`, accounting for
  * annexed/occupied regions in `state.occupationGrids` as well as fully eliminated states.
@@ -757,23 +888,12 @@ export function getEffectiveLandOwnerAtPoint(
       0.999999,
     );
     const idx = Math.floor(fy * occ.height) * occ.width + Math.floor(fx * occ.width);
-    if (occ.landMask[idx] === 1) {
-      let bestFaction: NationId = baseCid;
-      let bestWeight = baseNation && !baseNation.alive ? -1 : (occ.weights[baseCid]?.[idx] ?? 0);
-      for (let i = 0; i < occ.factions.length; i++) {
-        const fid = occ.factions[i];
-        if (fid === baseCid) continue;
-        if (state.nations[fid]?.alive === false) continue;
-        const w = occ.weights[fid]?.[idx] ?? 0;
-        if (w > bestWeight) {
-          bestWeight = w;
-          bestFaction = fid;
-        }
-      }
-      if (bestWeight > 0.05 && state.nations[bestFaction]?.alive !== false) {
-        return bestFaction;
-      }
-    }
+    const memory = getLandMemory(state);
+    const holders = remember(memory?.holdersByCountry, baseCid, () =>
+      describeGridHolders(state, occ, baseCid, memory !== null),
+    );
+    const holder = findGridHolder(state, holders, baseCid, idx);
+    if (holder) return holder;
   }
 
   if (baseNation && !baseNation.alive) {
@@ -792,7 +912,7 @@ export function getEffectiveLandOwnerAtPoint(
   return baseCid;
 }
 
-registerEffectiveLandOwnerResolver(getEffectiveLandOwnerAtPoint);
+registerLandLookups(getEffectiveLandOwnerAtPoint, getCountryAtPoint);
 
 /**
  * SOVEREIGN & ALLIED TERRITORY RULE (Country-level):
@@ -844,7 +964,19 @@ export function canCrossLandTransition(
 ): boolean {
   if (!toOwnerId) return false;
   if (!fromOwnerId || fromOwnerId === toOwnerId) return true;
+  const crossings = getLandRules(state, actorId)?.crossings;
+  const byDestination = crossings && remember(crossings, fromOwnerId, () => new Map<NationId, boolean | null>());
+  const rule = remember(byDestination, toOwnerId, () => getCrossingRule(state, actorId, fromOwnerId, toOwnerId));
+  return rule ?? canEnterHostileLandAtPoint(state, fromOwnerId, toOwnerId, toPt);
+}
 
+/** Whether `actorId` may cross between two holders' land, or null when the host's own border strip decides. */
+function getCrossingRule(
+  state: GameState,
+  actorId: NationId,
+  fromOwnerId: NationId,
+  toOwnerId: NationId,
+): boolean | null {
   // Moving into own, allied, puppet, or annexed eliminated territory is always a peaceful/friendly entry
   if (
     toOwnerId === actorId ||
@@ -869,7 +1001,7 @@ export function canCrossLandTransition(
     !areHostileOrAtWar(state, actorId, fromOwnerId) &&
     !areAtFullWar(state, fromOwnerId, toOwnerId)
   ) {
-    return canEnterHostileLandAtPoint(state, fromOwnerId, toOwnerId, toPt);
+    return null;
   }
 
   return true;
@@ -908,6 +1040,18 @@ export function canLandUnitEnterPoint(
     baseCountryOverride !== undefined ? baseCountryOverride : getCountryAtPoint(pt);
   if (!baseCid) return false;
 
+  const rules = getLandRules(state, actorId);
+  const stripFoe = remember(rules?.stripFoe, baseCid, () => getBorderStripFoe(state, actorId, baseCid));
+  if (stripFoe) return canEnterHostileLandAtPoint(state, actorId, stripFoe, pt);
+
+  const holderId = getEffectiveLandOwnerAtPoint(state, pt, baseCid);
+  if (!holderId) return false;
+  const entry = remember(rules?.entry, holderId, () => getEntryRule(state, actorId, holderId));
+  return typeof entry === "boolean" ? entry : canEnterHostileLandAtPoint(state, actorId, entry, pt);
+}
+
+/** The country `actorId` is in border hostilities with over `baseCid`, whoever holds the spot itself. */
+function getBorderStripFoe(state: GameState, actorId: NationId, baseCid: NationId): NationId | null {
   const baseSov = getBaseTerritorySovereign(state, baseCid);
 
   // HARD BORDER-CONFLICT CLAMP:
@@ -919,19 +1063,16 @@ export function canLandUnitEnterPoint(
     state.nations[baseSov]?.alive !== false &&
     areInHostilities(state, actorId, baseSov)
   ) {
-    return canEnterHostileLandAtPoint(state, actorId, baseSov, pt);
+    return baseSov;
   }
+  return null;
+}
 
-  const effectiveOwner = getEffectiveLandOwnerAtPoint(state, pt, baseCid);
-  if (!effectiveOwner) return false;
-  if (canLandUnitEnterCountry(state, actorId, effectiveOwner)) {
-    return true;
-  }
-  const effSov = getBaseTerritorySovereign(state, effectiveOwner);
-  if (areInHostilities(state, actorId, effSov)) {
-    return canEnterHostileLandAtPoint(state, actorId, effSov, pt);
-  }
-  return false;
+/** Whether `actorId` may enter land held by `holderId`, or the foe whose border strip decides. */
+function getEntryRule(state: GameState, actorId: NationId, holderId: NationId): boolean | NationId {
+  if (canLandUnitEnterCountry(state, actorId, holderId)) return true;
+  const holderSov = getBaseTerritorySovereign(state, holderId);
+  return areInHostilities(state, actorId, holderSov) ? holderSov : false;
 }
 
 function isLandCellPermitted(
@@ -943,16 +1084,79 @@ function isLandCellPermitted(
 ): boolean {
   if (row < 0 || row >= ROWS) return false;
   const id = cellIdx(col, row);
-  if (!grid.landPassable[id] || grid.ownerIdx[id] < 0) return false;
-  const cid = WORLD_COUNTRIES[grid.ownerIdx[id]].id;
-  if (
-    !state.occupationGrids[cid] &&
-    state.nations[cid]?.alive !== false &&
-    !areInHostilities(state, actorId, cid)
-  ) {
-    return canLandUnitEnterCountry(state, actorId, cid);
+  const ownerIdx = grid.ownerIdx[id];
+  if (!grid.landPassable[id] || ownerIdx < 0) return false;
+  const cid = WORLD_COUNTRIES[ownerIdx].id;
+  const rules = getLandRules(state, actorId);
+  let whole = rules?.wholeCountry[ownerIdx];
+  if (whole === undefined) {
+    whole =
+      !state.occupationGrids[cid] && state.nations[cid]?.alive !== false && !areInHostilities(state, actorId, cid)
+        ? canLandUnitEnterCountry(state, actorId, cid)
+        : null;
+    if (rules) rules.wholeCountry[ownerIdx] = whole;
   }
-  return canLandUnitEnterPoint(state, actorId, cellCenter(col, row), cid);
+  if (whole !== null) return whole;
+  const known = rules?.cellEntry[id];
+  if (known) return known === 2;
+  const isOpen = canLandUnitEnterPoint(state, actorId, cellCenter(col, row), cid);
+  if (rules) rules.cellEntry[id] = isOpen ? 2 : 1;
+  return isOpen;
+}
+
+/** Who holds the land at the middle of a cell. */
+function getCellHolder(grid: NavGridData, state: GameState, id: number): NationId | null {
+  const memory = getLandMemory(state);
+  const known = memory?.holderByCell[id];
+  if (memory && known) return memory.holderIds[known - 1];
+
+  const ownerIdx = grid.ownerIdx[id];
+  if (ownerIdx < 0) return null;
+  const row = Math.floor(id / COLS);
+  const holder = getEffectiveLandOwnerAtPoint(state, cellCenter(id - row * COLS, row), WORLD_COUNTRIES[ownerIdx].id);
+  if (memory) {
+    let index = memory.holderIds.indexOf(holder);
+    if (index < 0) index = memory.holderIds.push(holder) - 1;
+    memory.holderByCell[id] = index + 1;
+  }
+  return holder;
+}
+
+/** Whether the borders let `actorId` step from one cell to a neighboring one it may stand in. */
+function isCellStepAllowed(
+  grid: NavGridData,
+  state: GameState,
+  actorId: NationId,
+  fromId: number,
+  toId: number,
+): boolean {
+  const from = getCellHolder(grid, state, fromId);
+  const to = getCellHolder(grid, state, toId);
+  if (!from || !to || from === to) return true;
+  const toRow = Math.floor(toId / COLS);
+  return canCrossLandTransition(state, actorId, from, to, cellCenter(toId - toRow * COLS, toRow));
+}
+
+/** False when no route `actorId`'s land units could take leads from one cell to the other. */
+function isCellInReach(grid: NavGridData, state: GameState, actorId: NationId, startId: number, goalId: number): boolean {
+  const memory = getLandMemory(state);
+  const rules = getLandRules(state, actorId);
+  if (!memory || !rules) return true;
+  if (!rules.reach) {
+    rules.reach = new LandReach(
+      COLS,
+      ROWS,
+      cellAreas.borrow(memory.stretch),
+      (id) => {
+        const row = Math.floor(id / COLS);
+        return isLandCellPermitted(grid, state, actorId, id - row * COLS, row);
+      },
+      (fc, fr, tc, tr) =>
+        getLandEdgeKind(grid, fc, fr, tc, tr) !== EDGE_BLOCKED &&
+        isCellStepAllowed(grid, state, actorId, fr * COLS + fc, tr * COLS + tc),
+    );
+  }
+  return rules.reach.canReach(startId, goalId);
 }
 
 function isTrueOceanCell(grid: NavGridData, col: number, row: number): boolean {
@@ -1278,6 +1482,9 @@ function stringPullPath(
   return pulled;
 }
 
+/** Cells to search before it pays to find out whether there is a way at all. Many routes are found sooner. */
+const LONG_SEARCH_CELLS = 400;
+
 function runGridAStar(
   grid: NavGridData,
   startCol: number,
@@ -1290,6 +1497,8 @@ function runGridAStar(
   extraCellCost?: (cellId: number) => number,
   heuristicWeight = 1.0,
   canStep?: (fromCol: number, fromRow: number, toCol: number, toRow: number) => boolean,
+  /** Asked once the search has gone on for a while, to stop it from looking everywhere for a way that does not exist */
+  isGoalInReach?: () => boolean,
 ): Array<[number, number]> | null {
   if (startCol === goalCol && startRow === goalRow) {
     return [[goalCol, goalRow]];
@@ -1331,6 +1540,7 @@ function runGridAStar(
     if (astarStateStamp[curr] === closedTag) continue;
     astarStateStamp[curr] = closedTag;
     expansions += 1;
+    if (expansions === LONG_SEARCH_CELLS && isGoalInReach && !isGoalInReach()) return null;
 
     const r = Math.floor(curr / COLS);
     const c = curr - r * COLS;
@@ -1569,6 +1779,16 @@ export function computeLandPath(
   to: GeoPoint,
   excludeUnitIds?: ReadonlySet<string>,
 ): GeoPoint[] {
+  return withStableBorders(state, () => findLandPath(state, actorId, from, to, excludeUnitIds));
+}
+
+function findLandPath(
+  state: GameState,
+  actorId: NationId,
+  from: GeoPoint,
+  to: GeoPoint,
+  excludeUnitIds?: ReadonlySet<string>,
+): GeoPoint[] {
   const grid = buildNavGrid();
 
   // First check destination point permission (respecting adjusted peacetime annexed borders)!
@@ -1643,50 +1863,16 @@ export function computeLandPath(
     return [goalSnap.point];
   }
 
-  // Zero-allocation stamped passability memo cache so each cell's border check runs at most once!
-  permCacheCounter = (permCacheCounter + 1) >>> 0;
-  if (permCacheCounter >= 0x7fffffff) {
-    permCacheStamp.fill(0);
-    permCacheCounter = 1;
-  }
-  const curPermStamp = permCacheCounter;
-  const checkCell = (c: number, r: number): boolean => {
-    if (r < 0 || r >= ROWS) return false;
-    const id = r * COLS + wrapCol(c);
-    if (permCacheStamp[id] === curPermStamp) {
-      return permCacheValue[id] === 1;
-    }
-    const ok = isLandCellPermitted(grid, state, actorId, c, r);
-    permCacheStamp[id] = curPermStamp;
-    permCacheValue[id] = ok ? 1 : 0;
-    return ok;
-  };
-
-  const getCellOwner = (c: number, r: number): NationId | null => {
-    const wc = wrapCol(c);
-    const idx = grid.ownerIdx[r * COLS + wc];
-    const baseCid = idx >= 0 ? WORLD_COUNTRIES[idx].id : null;
-    if (!baseCid) return null;
-    if (!state.occupationGrids[baseCid] && state.nations[baseCid]?.alive !== false) {
-      return baseCid;
-    }
-    return getEffectiveLandOwnerAtPoint(state, cellCenter(wc, r), baseCid);
-  };
-
-  const checkCellStep = (fc: number, fr: number, tc: number, tr: number): boolean => {
-    const fromOwner = getCellOwner(fc, fr);
-    const toOwner = getCellOwner(tc, tr);
-    if (!fromOwner || !toOwner || fromOwner === toOwner) return true;
-    return canCrossLandTransition(state, actorId, fromOwner, toOwner, cellCenter(wrapCol(tc), tr));
-  };
+  const isGoalInReach = () => isCellInReach(grid, state, actorId, startCellId, goalCellId);
+  if (getLandRules(state, actorId)?.reach && !isGoalInReach()) return [];
 
   // Terrain between cells is known up front. Borders move with the war, so legs that touch occupied, contested or
   // third-party soil are checked against the live rules afterwards, and the search reruns around any that fail.
   const closedEdges = new Set<number>();
   const canStep = (fc: number, fr: number, tc: number, tr: number): boolean =>
     getLandEdgeKind(grid, fc, fr, tc, tr) !== EDGE_BLOCKED &&
-    !closedEdges.has(edgeSlot(fc, fr, tc, tr)) &&
-    checkCellStep(fc, fr, tc, tr);
+    (closedEdges.size === 0 || !closedEdges.has(edgeSlot(fc, fr, tc, tr))) &&
+    isCellStepAllowed(grid, state, actorId, fr * COLS + fc, tr * COLS + tc);
 
   const hasUniformRules = new Map<number, boolean>();
   const isUniformCountry = (ownerIdx: number): boolean => {
@@ -1728,7 +1914,7 @@ export function computeLandPath(
       startCell.row,
       goalCell.col,
       goalCell.row,
-      checkCell,
+      isPermittedCell,
       true,
       28000,
       (nid) => {
@@ -1738,6 +1924,7 @@ export function computeLandPath(
       },
       1.0,
       canStep,
+      isGoalInReach,
     );
     if (!cells) break;
     route = startCellId === goalCellId ? cells : [[startCell.col, startCell.row], ...cells];
@@ -1870,6 +2057,43 @@ interface CoastPortPair {
   readonly basin: number;
 }
 
+/** Where units on this land cell can board or land, and the water next to it. */
+function findCoastSpot(
+  grid: NavGridData,
+  c: number,
+  r: number,
+  requiredBasin: number,
+  isValidLandPoint: (p: GeoPoint) => boolean,
+): CoastPortPair | null {
+  const landPt = safePermittedCellPoint(grid, c, r, isValidLandPoint);
+  if (!isValidLandPoint(landPt)) return null;
+  // Boarding and landing both cross this leg, so every point must be permitted soil or open water
+  const isShoreLegPoint = (p: GeoPoint): boolean => isNavigableWaterPoint(p) || isValidLandPoint(p);
+
+  for (let sdr = -1; sdr <= 1; sdr++) {
+    const sr = r + sdr;
+    if (sr < 1 || sr >= ROWS - 1) continue;
+    for (let sdc = -1; sdc <= 1; sdc++) {
+      if (sdr === 0 && sdc === 0) continue;
+      const sc = wrapCol(c + sdc);
+      const sid = cellIdx(sc, sr);
+      if (grid.oceanPassable[sid] !== 1) continue;
+      const basin = grid.oceanBasinId[sid];
+      if (requiredBasin >= 0 && basin !== requiredBasin) continue;
+      const seaPt = cellCenter(sc, sr);
+      // A carved channel cell can be dry land: units only board or land at a point that really is at sea
+      if (
+        !isPointOnLand(seaPt) &&
+        isNavigableWaterPoint(seaPt) &&
+        segmentClear(landPt, seaPt, isShoreLegPoint, 7)
+      ) {
+        return { landPt, seaPt, basin };
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * Scans outward around `(refCol, refRow)` on `refLandmass` for the nearest permitted coastal land cell
  * directly adjacent to a navigable ocean cell (optionally restricted to `requiredBasin`).
@@ -1897,6 +2121,14 @@ function findNearestPermittedCoastPair(
     }
     return true;
   };
+  const coastSpots = getLandRules(state, actorId)?.coastSpots;
+  const knownSpots =
+    coastSpots &&
+    remember(
+      coastSpots,
+      `${attackTargetEnemyId ?? ""}|${requiredBasin}`,
+      () => new Map<number, CoastPortPair | null>(),
+    );
 
   let best: CoastPortPair | null = null;
   let bestDist = Infinity;
@@ -1909,45 +2141,16 @@ function findNearestPermittedCoastPair(
         if (ring > 0 && Math.abs(dr) !== ring && Math.abs(dc) !== ring) continue;
         const c = wrapCol(refCol + dc);
         const id = cellIdx(c, r);
+        if (grid.isBesideWater[id] === 0) continue;
         if (refLandmass >= 0 && grid.landmassId[id] !== refLandmass) continue;
         if (!isLandCellPermitted(grid, state, actorId, c, r)) continue;
 
-        const landPt = safePermittedCellPoint(grid, c, r, isValidLandPoint);
-        if (!isValidLandPoint(landPt)) continue;
-        // Boarding and landing both cross this leg, so every point must be permitted soil or open water
-        const isShoreLegPoint = (p: GeoPoint): boolean => isNavigableWaterPoint(p) || isValidLandPoint(p);
-
-        let adjSeaPt: GeoPoint | null = null;
-        let adjBasin = -1;
-        for (let sdr = -1; sdr <= 1 && !adjSeaPt; sdr++) {
-          const sr = r + sdr;
-          if (sr < 1 || sr >= ROWS - 1) continue;
-          for (let sdc = -1; sdc <= 1; sdc++) {
-            if (sdr === 0 && sdc === 0) continue;
-            const sc = wrapCol(c + sdc);
-            const sid = cellIdx(sc, sr);
-            if (grid.oceanPassable[sid] !== 1) continue;
-            const b = grid.oceanBasinId[sid];
-            if (requiredBasin >= 0 && b !== requiredBasin) continue;
-            const candSea = cellCenter(sc, sr);
-            // A carved channel cell can be dry land: units only board or land at a point that really is at sea
-            if (
-              !isPointOnLand(candSea) &&
-              isNavigableWaterPoint(candSea) &&
-              segmentClear(landPt, candSea, isShoreLegPoint, 7)
-            ) {
-              adjSeaPt = candSea;
-              adjBasin = b;
-              break;
-            }
-          }
-        }
-        if (!adjSeaPt) continue;
-
-        const d = haversineKm(refPt, landPt);
+        const spot = remember(knownSpots, id, () => findCoastSpot(grid, c, r, requiredBasin, isValidLandPoint));
+        if (!spot) continue;
+        const d = haversineKm(refPt, spot.landPt);
         if (d < bestDist) {
           bestDist = d;
-          best = { landPt, seaPt: adjSeaPt, basin: adjBasin };
+          best = spot;
         }
       }
     }
@@ -1963,6 +2166,16 @@ function findNearestPermittedCoastPair(
  * ONLY when no pure overland route exists between `from` and `to`, while strictly enforcing war border permissions!
  */
 export function computeAmphibiousPath(
+  state: GameState,
+  actorId: NationId,
+  from: GeoPoint,
+  to: GeoPoint,
+  excludeUnitIds?: ReadonlySet<string>,
+): GeoPoint[] {
+  return withStableBorders(state, () => findAmphibiousPath(state, actorId, from, to, excludeUnitIds));
+}
+
+function findAmphibiousPath(
   state: GameState,
   actorId: NationId,
   from: GeoPoint,

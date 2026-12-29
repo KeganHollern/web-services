@@ -14,10 +14,10 @@ import {
   WORLD_CITIES,
   WORLD_COUNTRIES,
 } from "../data/scenario-2024";
-import { generateAICommandsForTick } from "./ai";
+import { planAICommands } from "./ai";
 import { createCity } from "./cities";
 import { snapshotHostilitiesBorderBaseline } from "./conflict";
-import { executeDiploCommand, stepDailyDiplomacyAndOccupation } from "./diplomacy";
+import { dailyDiplomacyPieces, executeDiploCommand, stepDailyDiplomacyAndOccupation } from "./diplomacy";
 import {
   advanceProductionAndResearchProgress,
   applyPolicyCommand,
@@ -29,7 +29,7 @@ import {
   stepDailyEconomy,
 } from "./economy";
 import { executeEventOrPoliticsCommand, stepEventsAndPoliticsDaily, triggerOpeningEvents } from "./events";
-import { seedInitialFrontline2024, stepFrontlinesAndSupply } from "./frontline";
+import { frontlineAndSupplyPieces, seedInitialFrontline2024, stepFrontlinesAndSupply } from "./frontline";
 import { snapToNearestPermittedLand } from "./nav";
 import { createDeposits } from "./occupation";
 import { computeStateHash, createSeedState } from "./prng";
@@ -53,7 +53,7 @@ import {
   advanceContinuousMotion,
   executeWarfareCommand,
   seedInitialMilitary2024,
-  stepWarfareTick,
+  warfareTickPieces,
 } from "./warfare";
 
 export const START_DATE_UTC_MS = Date.UTC(2024, 10, 6, 12, 0, 0); // Nov 6, 2024 12:00 UTC
@@ -504,12 +504,27 @@ export function stepSimulation(
   includeAI = true,
   motionAlreadyApplied = false,
 ): GameState {
+  const work = tickPieces(state, externalCommands, includeAI, motionAlreadyApplied);
+  while (!work.next().done);
+  return state;
+}
+
+/**
+ * The work of `stepSimulation` in small pieces, so a large war does not hold up drawing. Units may move and fronts may be
+ * painted between two pieces, but orders have to wait until the tick is complete.
+ */
+export function* tickPieces(
+  state: GameState,
+  externalCommands: readonly StampedCommand[],
+  includeAI: boolean,
+  motionAlreadyApplied: boolean,
+): Generator<void, void> {
   state.tick += 1;
   state.simTimestampUtcMs = state.startDateUtcMs + state.tick * HOURS_PER_TICK * 3600 * 1000;
 
   const allCommands: StampedCommand[] = [...externalCommands];
   if (includeAI) {
-    const aiCmds = generateAICommandsForTick(state);
+    const aiCmds = yield* planAICommands(state);
     let aiSeq = 10000;
     for (const item of aiCmds) {
       aiSeq += 1;
@@ -532,13 +547,15 @@ export function stepSimulation(
 
   for (const stamped of allCommands) {
     applyGameCommand(state, stamped.actorNationId, stamped.command);
+    yield;
   }
 
-  stepWarfareTick(state, HOURS_PER_TICK, motionAlreadyApplied);
+  yield* warfareTickPieces(state, HOURS_PER_TICK, motionAlreadyApplied);
   if (!motionAlreadyApplied) {
     advanceProductionAndResearchProgress(state, HOURS_PER_TICK);
   }
   completeReadyProductionAndResearch(state);
+  yield;
   if (!motionAlreadyApplied) {
     stepFrontlinesAndSupply(state, HOURS_PER_TICK, true);
     if (state.tick % TICKS_PER_DAY === 0) {
@@ -556,9 +573,9 @@ export function stepSimulation(
       stepDailyEconomy(state);
     } else if (dayPhase === 1 || dayPhase === 5) {
       // Runs twice a day, so each pass covers half a day of supply
-      stepFrontlinesAndSupply(state, 0, true, (TICKS_PER_DAY / 2) * HOURS_PER_TICK);
+      yield* frontlineAndSupplyPieces(state, 0, true, (TICKS_PER_DAY / 2) * HOURS_PER_TICK);
     } else if (dayPhase === 2) {
-      if (state.day > 0) stepDailyDiplomacyAndOccupation(state);
+      if (state.day > 0) yield* dailyDiplomacyPieces(state);
     } else if (dayPhase === 6) {
       if (state.day > 0) stepEventsAndPoliticsDaily(state);
     }
@@ -571,8 +588,6 @@ export function stepSimulation(
     state.rngState,
     Object.keys(state.units).length,
   );
-
-  return state;
 }
 
 /** Adapter for CommandSidebar live macro slider ghost previews. */

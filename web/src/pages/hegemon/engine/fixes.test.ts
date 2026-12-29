@@ -379,7 +379,7 @@ describe("fog of war", () => {
         cyberTargeting: null,
         paradropUnitId: null,
       };
-      const renderer = new Canvas2DMapRenderer({ isUnitVisible });
+      const renderer = new Canvas2DMapRenderer({ createVisibilityCheck: () => isUnitVisible });
       renderer.mount(canvas);
       renderer.resize(1600, 900, 1);
       renderer.panTo({ lon: 95, lat: 32 }, zoom);

@@ -59,6 +59,7 @@ import {
 } from "./nav";
 import { ensureOccupationRecord } from "./occupation";
 import { nextRandom } from "./prng";
+import { withStableBorders } from "./stable-borders";
 import {
   digIn,
   getAttackShare,
@@ -587,6 +588,14 @@ function isOthRadarOnline(state: GameState, radar: UnitState): boolean {
   return true;
 }
 
+/** Beyond this, roughly measured, a unit cannot affect a battle whatever its technology. */
+const SUPPORT_REACH_KM: Partial<Record<UnitType, number>> = {
+  DRONE_SWARM: 780,
+  STRIKE_WING: 1800,
+  SAM_ABM: 744,
+  CARRIER_GROUP: 620,
+};
+
 function computeRegionalBattleMultipliers(
   state: GameState,
   nationId: NationId,
@@ -642,6 +651,8 @@ function computeRegionalBattleMultipliers(
   for (let ui = 0; ui < candidateUnits.length; ui++) {
     const u = candidateUnits[ui];
     if (u.hp <= 0) continue;
+    const reachKm = SUPPORT_REACH_KM[u.type];
+    if (!reachKm || fastTangentKm(u.pos.lon, u.pos.lat, battlePos.lon, battlePos.lat) > reachKm) continue;
     let isFriendly = u.nationId === nationId || areAllied(state, nationId, u.nationId);
     if (isFriendly && battleHost && areHostileOrAtWar(state, nationId, battleHost)) {
       if (
@@ -1918,11 +1929,30 @@ function getObserverSensorSnapshot(state: GameState, observerId: NationId): Cach
 }
 
 export function isUnitDetectedBy(state: GameState, unit: UnitState, observerId: NationId): boolean {
-  if (unit.nationId === observerId) return true;
-  if (areAllied(state, observerId, unit.nationId)) return true;
-  if (unit.revealUntilTick >= state.tick) return true;
+  return createDetector(state, observerId)(unit);
+}
 
-  const snap = getObserverSensorSnapshot(state, observerId);
+/**
+ * `isUnitDetectedBy` for asking about many units in a row: the observer's sensors are only gathered once, so nothing may
+ * move or switch its sensors on or off while the detector is in use.
+ */
+export function createDetector(state: GameState, observerId: NationId): (unit: UnitState) => boolean {
+  let sensors: CachedObserverSensors | null = null;
+  return (unit) => {
+    if (unit.nationId === observerId) return true;
+    if (areAllied(state, observerId, unit.nationId)) return true;
+    if (unit.revealUntilTick >= state.tick) return true;
+    sensors ??= getObserverSensorSnapshot(state, observerId);
+    return isUnitSensed(state, unit, observerId, sensors);
+  };
+}
+
+function isUnitSensed(
+  state: GameState,
+  unit: UnitState,
+  observerId: NationId,
+  snap: CachedObserverSensors,
+): boolean {
   const uQlon = (unit.pos.lon * 250) | 0;
   const uQlat = (unit.pos.lat * 250) | 0;
   const cachedEntry = snap.detectedCache.get(unit.id);
@@ -2485,8 +2515,14 @@ function interpolateHeadingRad(current: number, target: number, dtHours: number)
   return normalizeAngleRad(current + angleDiff * Math.min(1, dtHours * 6));
 }
 
+/** How often a unit plans its way to its target anew, and how long it waits when nothing led there. */
+const PURSUIT_REFRESH_HOURS = 1.5;
+const PURSUIT_RETRY_HOURS = 12;
+
 interface UnitMotionTracker {
   hoursSinceRecompute: number;
+  /** The target that no route led to at the last try */
+  unreachableTargetId?: UnitId | CityId;
   trackedWpLon: number;
   trackedWpLat: number;
   bestDistKm: number;
@@ -2683,6 +2719,10 @@ function findOpenOceanSlotNear(
  * immediately clears `waypoints` and teleports cleanly to its nation's nearest controlled city.
  */
 export function repatriateStrandedUnits(state: GameState): void {
+  withStableBorders(state, () => bringStrandedUnitsHome(state));
+}
+
+function bringStrandedUnitsHome(state: GameState): void {
   const citiesByController = new Map<NationId, CityState[]>();
   for (const city of Object.values(state.cities)) {
     let list = citiesByController.get(city.controllerId);
@@ -2857,6 +2897,10 @@ function querySpatialNeighbors(
  */
 export function advanceContinuousMotion(state: GameState, dtHours: number): void {
   if (dtHours <= 0) return;
+  withStableBorders(state, () => moveEverything(state, dtHours));
+}
+
+function moveEverything(state: GameState, dtHours: number): void {
   const dtScale = dtHours / 3;
 
   // Precompute active conflict nations (DECLARED_WAR & PROXY_HOSTILITY) so peaceful nations skip ZoC & EW scans in O(1)
@@ -2925,7 +2969,6 @@ export function advanceContinuousMotion(state: GameState, dtHours: number): void
     for (let i = 0; i < neighborScratch.length; i++) {
       const cand = neighborScratch[i];
       if (cand.id === unit.id || cand.hp <= 0) continue;
-      if (!canEngageAtPoint(state, unit.nationId, cand.nationId, probePos, cand.pos)) continue;
 
       const candDom = UNIT_BLUEPRINTS[cand.type].domain;
       const isPrimaryBlocker = isNaval
@@ -2938,7 +2981,7 @@ export function advanceContinuousMotion(state: GameState, dtHours: number): void
           continue;
         }
         const d = haversineKm(probePos, cand.pos);
-        if (d <= closestDist) {
+        if (d <= closestDist && canEngageAtPoint(state, unit.nationId, cand.nationId, probePos, cand.pos)) {
           closestDist = d;
           closestFoe = cand;
         }
@@ -2948,7 +2991,10 @@ export function advanceContinuousMotion(state: GameState, dtHours: number): void
           continue;
         }
         const d = haversineKm(probePos, cand.pos);
-        if (d <= closestSupportDist) {
+        if (
+          d <= closestSupportDist &&
+          canEngageAtPoint(state, unit.nationId, cand.nationId, probePos, cand.pos)
+        ) {
           closestSupportDist = d;
           closestSupport = cand;
         }
@@ -2989,6 +3035,8 @@ export function advanceContinuousMotion(state: GameState, dtHours: number): void
 
     // Refresh pursuit waypoints when tracking a moving targetUnitId or targetCityId (throttled cleanly)
     if (unit.posture !== "RETREAT" && (unit.targetUnitId || unit.targetCityId)) {
+      const isUnreachable = throttle.unreachableTargetId === (unit.targetUnitId ?? unit.targetCityId);
+      const routeRefreshHours = isUnreachable ? PURSUIT_RETRY_HOURS : PURSUIT_REFRESH_HOURS;
       if (unit.targetUnitId) {
         const tgtUnit = state.units[unit.targetUnitId];
         if (
@@ -3006,10 +3054,11 @@ export function advanceContinuousMotion(state: GameState, dtHours: number): void
           if (
             distToTarget > stopDistKm &&
             (unit.waypoints.length === 0 || targetMovedKm > 45) &&
-            throttle.hoursSinceRecompute >= 1.5
+            throttle.hoursSinceRecompute >= routeRefreshHours
           ) {
             throttle.hoursSinceRecompute = 0;
             const newPath = computePathForUnitToTarget(state, unit, tgtUnit.pos);
+            throttle.unreachableTargetId = newPath.length > 0 ? undefined : unit.targetUnitId;
             if (newPath.length > 0) {
               unit.waypoints = newPath;
             }
@@ -3028,7 +3077,7 @@ export function advanceContinuousMotion(state: GameState, dtHours: number): void
           // never re-order them onto the city center on top of fellow besieging divisions!
           if (
             haversineKm(unit.pos, tgtCity.pos) > 92 &&
-            throttle.hoursSinceRecompute >= 1.5
+            throttle.hoursSinceRecompute >= routeRefreshHours
           ) {
             throttle.hoursSinceRecompute = 0;
             const excl = new Set([unit.id]);
@@ -3047,6 +3096,7 @@ export function advanceContinuousMotion(state: GameState, dtHours: number): void
                 unit.atSea ? null : getEffectiveLandOwnerAtPoint(state, unit.pos),
               ) ?? tgtCity.pos;
             const newPath = computePathForUnitToTarget(state, unit, siegeSlot, excl);
+            throttle.unreachableTargetId = newPath.length > 0 ? undefined : unit.targetCityId;
             if (newPath.length > 0) {
               unit.waypoints = newPath;
             }
@@ -4111,11 +4161,11 @@ function computeWarBorderSignature(state: GameState): number {
   return h;
 }
 
-export function stepWarfareTick(
+export function* warfareTickPieces(
   state: GameState,
   dtHours: number,
   motionAlreadyApplied = false,
-): void {
+): Generator<void, void> {
   const dtScale = Math.max(0.05, dtHours / 3);
   state.defcon = getWorldHighestNuclearDefcon(state);
 
@@ -4794,6 +4844,8 @@ export function stepWarfareTick(
     }
   }
 
+  yield;
+
   // -------------------------------------------------------------------------
   // 4. 6-Wedge Multi-Axis Urban City Sieges & Capitulation
   // -------------------------------------------------------------------------
@@ -5050,8 +5102,11 @@ export function stepWarfareTick(
     }
   }
   if (capitulationCandidates.size > 0) {
+    yield;
     evaluateCapitulations(state, capitulationCandidates);
   }
+
+  yield;
 
   // -------------------------------------------------------------------------
   // 4b. 100% Automatic Ranged Firing by Physical Map Units (SRBM, Drones, Jets, Ships & Subs!)
@@ -5071,23 +5126,33 @@ export function stepWarfareTick(
     const detectedEnemiesByObserver = new Map<NationId, UnitState[]>();
     const getDetectedWarEnemies = (observerId: NationId): UnitState[] => {
       let cached = detectedEnemiesByObserver.get(observerId);
-      if (cached) return cached;
-      cached = [];
+      if (!cached) {
+        cached = withStableBorders(state, () => listDetectedEnemies(observerId));
+        detectedEnemiesByObserver.set(observerId, cached);
+      }
+      return cached;
+    };
+    const listDetectedEnemies = (observerId: NationId): UnitState[] => {
+      const detected: UnitState[] = [];
+      const isDetected = createDetector(state, observerId);
+      const conflicts = new Map<NationId, "WAR" | "HOSTILITIES" | "NONE">();
       for (let i = 0; i < liveUnitsNow.length; i++) {
         const eu = liveUnitsNow[i];
-        if (eu.hp <= 0 || !areHostileOrAtWar(state, observerId, eu.nationId)) continue;
-        if (
-          !areAtFullWar(state, observerId, eu.nationId) &&
-          !isInConflictZoneAoE(state, observerId, eu.nationId, eu.pos)
-        ) {
-          continue;
+        if (eu.hp <= 0) continue;
+        let conflict = conflicts.get(eu.nationId);
+        if (!conflict) {
+          conflict = areAtFullWar(state, observerId, eu.nationId)
+            ? "WAR"
+            : areHostileOrAtWar(state, observerId, eu.nationId)
+              ? "HOSTILITIES"
+              : "NONE";
+          conflicts.set(eu.nationId, conflict);
         }
-        if (isUnitDetectedBy(state, eu, observerId)) {
-          cached.push(eu);
-        }
+        if (conflict === "NONE") continue;
+        if (conflict === "HOSTILITIES" && !isInConflictZoneAoE(state, observerId, eu.nationId, eu.pos)) continue;
+        if (isDetected(eu)) detected.push(eu);
       }
-      detectedEnemiesByObserver.set(observerId, cached);
-      return cached;
+      return detected;
     };
 
     const sortedLaunchers = liveUnitsNow
@@ -5113,6 +5178,7 @@ export function stepWarfareTick(
       if ((inFlightByLauncher.get(shooter.id) ?? 0) >= 2) continue;
       if ((inFlightAutoByActor.get(shooter.nationId) ?? 0) >= 14) continue;
 
+      if (!detectedEnemiesByObserver.has(shooter.nationId)) yield;
       const detectedFoes = getDetectedWarEnemies(shooter.nationId);
 
       // 1) MISSILE_COMPLEX (SRBM Launcher, stationary waypoints.length === 0, range 1,350 km)
@@ -5470,6 +5536,8 @@ export function stepWarfareTick(
       }
     }
   }
+
+  yield;
 
   // -------------------------------------------------------------------------
   // 5. ICBM / Cruise / Hypersonic Strikes & Automatic Regional Air Defense Interception

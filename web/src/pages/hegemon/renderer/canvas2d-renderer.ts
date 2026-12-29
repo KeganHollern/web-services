@@ -13,6 +13,7 @@ import {
   BORDER_CONFLICT_AOE_KM,
   BORDER_SKIRMISH_MAX_DEPTH_KM,
   getBaseTerritorySovereign,
+  getBorderStretches,
   getChokepointAoERadiusKm,
   getEffectiveCountrySovereign,
   getEmpireTouchedPolygons,
@@ -23,14 +24,12 @@ import {
   isInConflictZoneAoE,
   isNationDisruptingChokepoint,
   minDistanceToChainsKm,
-  resolveContourAwareHostAtPoint,
+  resolveBorderHosts,
 } from "../engine/conflict";
 import {
-  bearingRad,
   clamp,
   clampLat,
   deltaLon,
-  destinationGeo,
   fastTangentKm,
   geodesicCircle,
   haversineKm,
@@ -107,8 +106,20 @@ interface RenderedUnitHit {
 }
 
 export interface Canvas2DRendererOptions {
-  readonly isUnitVisible?: (state: GameState, unit: UnitState) => boolean;
+  /** Called once per frame: the check it returns decides which units are drawn in that frame. */
+  readonly createVisibilityCheck?: (state: GameState) => (unit: UnitState) => boolean;
 }
+
+/** The former border between two joined countries, by who holds both sides of it. */
+interface AbsorbedSeam {
+  readonly sovereignId: NationId;
+  readonly path: Path2D;
+}
+
+/** Fronts are repainted about this often, so looking for moved seams more often shows nothing new. */
+const SEAM_REFRESH_MS = 250;
+/** Time per frame for seams that are due. The rest wait for the next frame and keep their old line until then. */
+const SEAM_BUDGET_MS = 1;
 
 function millerV(latDeg: number): number {
   const rad = clampLat(latDeg) * DEG2RAD;
@@ -236,10 +247,14 @@ export class Canvas2DMapRenderer implements MapViewportRenderer {
     }
   >();
   private renderedUnits: RenderedUnitHit[] = [];
-  private readonly unitVisibleFn: (state: GameState, unit: UnitState) => boolean;
+  private readonly createVisibilityCheck: (state: GameState) => (unit: UnitState) => boolean;
+  private isUnitVisible: (unit: UnitState) => boolean = () => false;
+  private seamState: GameState | null = null;
+  private readonly seamsByPair = new Map<string, { seams: AbsorbedSeam[]; foundMs: number }>();
 
   constructor(options?: Canvas2DRendererOptions) {
-    this.unitVisibleFn = options?.isUnitVisible ?? isDetected;
+    this.createVisibilityCheck =
+      options?.createVisibilityCheck ?? ((state) => (unit) => isDetected(state, unit));
     this.cachedCountries = this.buildCountryCache();
     this.cachedCountryById = new Map(this.cachedCountries.map((c) => [c.geom.id, c]));
   }
@@ -703,6 +718,7 @@ export class Canvas2DMapRenderer implements MapViewportRenderer {
 
     const dtMs = this.lastRenderMs > 0 ? clamp(nowMs - this.lastRenderMs, 1, 64) : 16;
     this.lastRenderMs = nowMs;
+    this.isUnitVisible = this.createVisibilityCheck(state);
 
     if (!hud.isLobby) {
       this.rebuildFrameEffectiveSovereigns(state);
@@ -1443,7 +1459,7 @@ export class Canvas2DMapRenderer implements MapViewportRenderer {
       // Works across ALL combinations (full annex + gridded homeland like BLR<->UKR, full+full, partial+homeland, partial+full),
       // erasing any solid internal border wall and rendering the annexed country's original border as a crisp dashed line!
       if (!hud.isLobby && visibleNeighborPairs.length > 0) {
-        const absorbedSeams = this.collectAbsorbedAnnexedSeams(state, visibleNeighborPairs);
+        const absorbedSeams = this.collectAbsorbedAnnexedSeams(state, visibleNeighborPairs, nowMs);
         for (const seam of absorbedSeams) {
           const occStyle = this.getCountryFillAndStroke(seam.sovereignId, state, hud, breath);
 
@@ -1988,8 +2004,14 @@ export class Canvas2DMapRenderer implements MapViewportRenderer {
   private collectAbsorbedAnnexedSeams(
     state: GameState,
     visiblePairs: ReadonlyArray<readonly [NationId, NationId]>,
-  ): Array<{ sovereignId: NationId; path: Path2D }> {
-    const out: Array<{ sovereignId: NationId; path: Path2D }> = [];
+    nowMs: number,
+  ): AbsorbedSeam[] {
+    const out: AbsorbedSeam[] = [];
+    if (this.seamState !== state) {
+      this.seamState = state;
+      this.seamsByPair.clear();
+    }
+    const startMs = performance.now();
 
     for (let pi = 0; pi < visiblePairs.length; pi++) {
       const [cidA, cidB] = visiblePairs[pi];
@@ -2023,78 +2045,62 @@ export class Canvas2DMapRenderer implements MapViewportRenderer {
         Boolean(gridB && gridB.cachedContours.some((c) => !areHostileOrAtWar(state, cidB, c.occupierId)));
       if (!anyAnnexLink) continue;
 
-      const chains = getMutualBorderChains(cidA, cidB);
-      if (chains.length === 0) continue;
-
-      const bySovereign = new Map<NationId, GeoPoint[][]>();
-      for (const ch of chains) {
-        let curSub: GeoPoint[] = [];
-        let curSov: NationId | null = null;
-        const flushSub = () => {
-          if (curSub.length >= 2 && curSov) {
-            let list = bySovereign.get(curSov);
-            if (!list) {
-              list = [];
-              bySovereign.set(curSov, list);
-            }
-            list.push(curSub);
-          }
-          curSub = [];
-          curSov = null;
-        };
-
-        for (let i = 0; i < ch.length - 1; i++) {
-          const segStart = ch[i];
-          const segEnd = ch[i + 1];
-          const segKm = haversineKm(segStart, segEnd);
-          const subCount = segKm > 22 ? Math.min(16, Math.ceil(segKm / 20)) : 1;
-          for (let s = 0; s < subCount; s++) {
-            const p0 = s === 0 ? segStart : slerpGeo(segStart, segEnd, s / subCount);
-            const p1 = s + 1 === subCount ? segEnd : slerpGeo(segStart, segEnd, (s + 1) / subCount);
-            const mid: GeoPoint = {
-              lon: 0.5 * (p0.lon + p1.lon),
-              lat: 0.5 * (p0.lat + p1.lat),
-            };
-            const perp = (haversineKm(p0, p1) > 0.2 ? bearingRad(p0, p1) : 0) + Math.PI / 2;
-            const h1 = resolveContourAwareHostAtPoint(state, destinationGeo(mid, perp, 10));
-            const h2 = resolveContourAwareHostAtPoint(state, destinationGeo(mid, perp + Math.PI, 10));
-            const s1 = h1 ? getBaseTerritorySovereign(state, h1) : null;
-            const s2 = h2 ? getBaseTerritorySovereign(state, h2) : null;
-
-            let absorbedBy: NationId | null = null;
-            if (s1 && s1 === s2) {
-              const wartorn =
-                (s1 !== cidA && areHostileOrAtWar(state, s1, cidA)) ||
-                (s1 !== cidB && areHostileOrAtWar(state, s1, cidB));
-              if (!wartorn) {
-                absorbedBy = s1;
-              }
-            }
-
-            if (absorbedBy) {
-              if (curSub.length > 0 && curSov !== absorbedBy) flushSub();
-              if (curSub.length === 0) {
-                curSub.push({ lon: p0.lon, lat: p0.lat });
-                curSov = absorbedBy;
-              }
-              curSub.push({ lon: p1.lon, lat: p1.lat });
-            } else if (curSub.length > 0) {
-              flushSub();
-            }
-          }
-        }
-        if (curSub.length > 0) flushSub();
+      const pairKey = `${cidA}|${cidB}`;
+      let known = this.seamsByPair.get(pairKey);
+      const isDue = known && Math.abs(nowMs - known.foundMs) >= SEAM_REFRESH_MS;
+      if (!known || (isDue && performance.now() - startMs < SEAM_BUDGET_MS)) {
+        known = { seams: this.findGriddedSeams(state, cidA, cidB), foundMs: nowMs };
+        this.seamsByPair.set(pairKey, known);
       }
-
-      for (const [sovId, subChains] of bySovereign.entries()) {
-        out.push({
-          sovereignId: sovId,
-          path: this.buildNormalizedGeoPolygonsPath(subChains, false),
-        });
-      }
+      out.push(...known.seams);
     }
 
     return out;
+  }
+
+  /** Walks the pre-war border of two countries for the stretches that one side now holds both sides of. */
+  private findGriddedSeams(state: GameState, cidA: NationId, cidB: NationId): AbsorbedSeam[] {
+    const bySovereign = new Map<NationId, GeoPoint[][]>();
+    for (const stretches of getBorderStretches(cidA, cidB, 10, true)) {
+      let curSub: GeoPoint[] = [];
+      let curSov: NationId | null = null;
+      const flushSub = () => {
+        if (curSub.length >= 2 && curSov) {
+          const list = bySovereign.get(curSov);
+          if (list) list.push(curSub);
+          else bySovereign.set(curSov, [curSub]);
+        }
+        curSub = [];
+        curSov = null;
+      };
+
+      for (const stretch of stretches) {
+        const [h1, h2] = resolveBorderHosts(state, stretch);
+        const holder = h1 ? getBaseTerritorySovereign(state, h1) : null;
+        const isAbsorbed =
+          holder !== null &&
+          h2 !== null &&
+          getBaseTerritorySovereign(state, h2) === holder &&
+          (holder === cidA || !areHostileOrAtWar(state, holder, cidA)) &&
+          (holder === cidB || !areHostileOrAtWar(state, holder, cidB));
+        if (!isAbsorbed) {
+          flushSub();
+          continue;
+        }
+        if (curSov !== holder) flushSub();
+        if (curSub.length === 0) {
+          curSub.push(stretch.start);
+          curSov = holder;
+        }
+        curSub.push(stretch.end);
+      }
+      flushSub();
+    }
+
+    return Array.from(bySovereign, ([sovereignId, subChains]) => ({
+      sovereignId,
+      path: this.buildNormalizedGeoPolygonsPath(subChains, false),
+    }));
   }
 
   private getCachedMutualBorderPath(countryA: NationId, countryB: NationId): Path2D | null {
@@ -2301,10 +2307,8 @@ export class Canvas2DMapRenderer implements MapViewportRenderer {
     if (!owner) return false;
     for (const u of activeGroundUnits) {
       if (u.nationId === ownerId) continue;
-      if (!areHostileOrAtWar(state, ownerId, u.nationId)) continue;
-      if (fastTangentKm(pos.lon, pos.lat, u.pos.lon, u.pos.lat) <= 130) {
-        if (haversineKm(pos, u.pos) <= 115) return true;
-      }
+      if (Math.abs(pos.lat - u.pos.lat) > 1.2 || haversineKm(pos, u.pos) > 115) continue;
+      if (areHostileOrAtWar(state, ownerId, u.nationId)) return true;
     }
     return false;
   }
@@ -2394,7 +2398,7 @@ export class Canvas2DMapRenderer implements MapViewportRenderer {
         if (!isFriendly) continue;
       } else {
         if (!isFriendly && !isHostile && u.nationId !== state.playerNationId) continue;
-        if (!isFriendly && !this.unitVisibleFn(state, u)) continue;
+        if (!isFriendly && !this.isUnitVisible(u)) continue;
       }
 
       if (u.type === "OTH_RADAR") radars.push(u);
@@ -2786,7 +2790,7 @@ export class Canvas2DMapRenderer implements MapViewportRenderer {
           u.hp > 0 &&
           u.nationId === nid &&
           u.type === "CARRIER_GROUP" &&
-          this.unitVisibleFn(state, u)
+          this.isUnitVisible(u)
         ) {
           ships.push(u);
         }
@@ -3647,7 +3651,7 @@ export class Canvas2DMapRenderer implements MapViewportRenderer {
         !hud.isLobby && this.zoom >= 1.8 && nationsAtWar.has(unit.nationId);
       const isShownOpenly =
         !isPlayerEnemy && (isAlly || isVolunteerRecipient || isActiveWarTheaterVisible);
-      if (!isOwn && !isShownOpenly && !this.unitVisibleFn(state, unit)) {
+      if (!isOwn && !isShownOpenly && !this.isUnitVisible(unit)) {
         continue;
       }
 
@@ -3748,7 +3752,7 @@ export class Canvas2DMapRenderer implements MapViewportRenderer {
         const isShownOpenly =
           !this.isHostileOrAtWarWithPlayer(state, unit.nationId) &&
           (isAlly || isVolunteer || isWarTheater);
-        if (!isShownOpenly && !this.unitVisibleFn(state, unit)) {
+        if (!isShownOpenly && !this.isUnitVisible(unit)) {
           continue;
         }
       }

@@ -16,6 +16,7 @@ import {
   clearHostilitiesBorderBaseline,
   closeConflictsOfEliminatedNation,
   computeCeasefireMilitaryPower,
+  sumUnitPower,
   computeLiveBilateralBorderChains,
   computeOccupiedTerritoryShare,
   countWarshipsInChokepointAoE,
@@ -1743,6 +1744,12 @@ function stepChokepointDisruptionReactions(state: GameState): void {
 }
 
 export function stepDailyDiplomacyAndOccupation(state: GameState): void {
+  const work = dailyDiplomacyPieces(state);
+  while (!work.next().done);
+}
+
+/** The work of `stepDailyDiplomacyAndOccupation`, pausing between its parts. */
+export function* dailyDiplomacyPieces(state: GameState): Generator<void, void> {
   // 1. Sync conflictStartedDay on active hostilities, enforce peacetime-only DEFCON 5, cool GEI & sync DEFCON
   for (const nat of Object.values(state.nations)) {
     if (!nat.alive) continue;
@@ -1769,16 +1776,21 @@ export function stepDailyDiplomacyAndOccupation(state: GameState): void {
   updateDailyNatoCohesion(state);
   const nationIds = Object.keys(state.nations);
   stepStaggeredDiplomaticDrift(state, nationIds);
+  yield;
 
   // 3. Emergent Defensive Coalitions
   stepEmergentDefensiveCoalitions(state, nationIds);
+  yield;
 
   // 4. Interested-State Chokepoint Disruption Reactions & AI Ceasefire Proposals to Player
   stepChokepointDisruptionReactions(state);
+  yield;
   stepAICeasefireProposalsToPlayer(state);
+  yield;
 
   // 5. Proxy Operations (fundingOpposition & fundingSeparatists)
   stepProxyOperations(state, nationIds);
+  yield;
 
   // 6. Occupation: resistance decay, garrisons & uprisings
   stepOccupations(state);
@@ -1920,6 +1932,80 @@ function computeNationCoercivePower(state: GameState, nation: NationState): numb
   return Math.max(5, (econMilPower + unitPower + regPower) * credScale * nukeScale);
 }
 
+interface CallToArmsAnswer {
+  readonly nation: NationState;
+  readonly answer: "JOINS_ATTACKER" | "JOINS_TARGET" | "REFUSES";
+  readonly isNatoAlly: boolean;
+}
+
+/** NATO cohesion once `actor` attacks `target`: a Russian attack on Europe pulls the alliance together. */
+function getCohesionUnderAttack(state: GameState, actor: NationState, target: NationState): number {
+  const rally = actor.id === "RUS" && target.continent === "Europe" ? 14 : 0;
+  return clamp(state.natoCohesion + rally, 0, 100);
+}
+
+/**
+ * What every other nation would do if `actor` declared war on `target` now: puppets follow their overlord, and allies,
+ * guarantors and NATO members honor their word or break it. Nations without a say in it are left out.
+ */
+function planCallToArms(state: GameState, actor: NationState, target: NationState): CallToArmsAnswer[] {
+  const targetInNato = NATO_MEMBERS.has(target.id) && !target.flags.nato_opted_out?.value;
+  const actorInNato = NATO_MEMBERS.has(actor.id) && !actor.flags.nato_opted_out?.value;
+  const isNatoTarget = targetInNato && !actorInNato;
+  let natoCohesion = getCohesionUnderAttack(state, actor, target);
+
+  const answers: CallToArmsAnswer[] = [];
+  for (const nation of Object.values(state.nations)) {
+    const { id } = nation;
+    if (!nation.alive || id === actor.id || id === target.id) continue;
+
+    // Puppets join their overlord (unless bound by an active truce)
+    if (nation.puppetOf === actor.id && !areAtWar(state, id, target.id) && !hasActiveTruce(state, id, target.id)) {
+      answers.push({ nation, answer: "JOINS_ATTACKER", isNatoAlly: false });
+      continue;
+    }
+    if (nation.puppetOf === target.id && !areAtWar(state, id, actor.id) && !hasActiveTruce(state, id, actor.id)) {
+      answers.push({ nation, answer: "JOINS_TARGET", isNatoAlly: false });
+      continue;
+    }
+
+    if (areAtWar(state, id, actor.id) || areAllied(state, id, actor.id)) continue;
+
+    // NATO Article 5 respects nato_opted_out & alliance splits
+    const isNatoAlly =
+      isNatoTarget &&
+      NATO_MEMBERS.has(id) &&
+      !nation.flags.nato_opted_out?.value &&
+      !hasActiveAllianceSplitFlag(state, id, target.id);
+    if (!isNatoAlly && !getEdge(state, id, target.id).guarantee && !areAllied(state, id, target.id)) continue;
+
+    let honorsPact = false;
+    if (!hasActiveTruce(state, id, actor.id)) {
+      if (isNatoAlly) {
+        const usaReluctant = id === "USA" && natoCohesion < 40 && nation.alignY < -50;
+        honorsPact = !usaReluctant && (natoCohesion >= 42 || nation.credibility * 65 + natoCohesion * 0.6 >= 58);
+      } else {
+        honorsPact = nation.credibility >= 0.45;
+      }
+    }
+    // Every NATO member that stays out makes the next one less sure
+    if (isNatoAlly && !honorsPact) natoCohesion = clamp(natoCohesion - 16, 0, 100);
+    answers.push({ nation, answer: honorsPact ? "JOINS_TARGET" : "REFUSES", isNatoAlly });
+  }
+  return answers;
+}
+
+/** The nations that would go to war with `actorId`, besides `targetId` itself, if it declared war on `targetId` now. */
+export function listNationsJoiningTarget(state: GameState, actorId: NationId, targetId: NationId): NationId[] {
+  const actor = state.nations[actorId];
+  const target = state.nations[targetId];
+  if (!actor?.alive || !target?.alive || actorId === targetId) return [];
+  if (areAtWar(state, actorId, targetId) || hasActiveTruce(state, actorId, targetId)) return [];
+  return planCallToArms(state, actor, target)
+    .filter(({ answer }) => answer === "JOINS_TARGET")
+    .map(({ nation }) => nation.id);
+}
+
 export function declareWarWithCallToArms(
   state: GameState,
   actor: NationState,
@@ -1929,16 +2015,16 @@ export function declareWarWithCallToArms(
   // Multi-year peace truces strictly prohibit direct war declarations between signatories
   if (hasActiveTruce(state, actor.id, target.id)) return;
 
+  // Planned before anything changes, so it is exactly what `listNationsJoiningTarget` warned about
+  const answers = planCallToArms(state, actor, target);
+  state.natoCohesion = getCohesionUnderAttack(state, actor, target);
+
   openWarBetweenPair(state, actor.id, target.id);
   addWorldInfamyAndOpinionShift(state, actor.id, 24, -25, {
     scope: "TOTAL_WAR",
     targetId: target.id,
     partnerNeighborOpinionDelta: -40,
   });
-
-  if (actor.id === "RUS" && target.continent === "Europe") {
-    state.natoCohesion = clamp(state.natoCohesion + 14, 0, 100);
-  }
 
   const bothMajors =
     (actor.isMajor || MAJOR_POWERS.has(actor.id)) &&
@@ -1959,63 +2045,12 @@ export function declareWarWithCallToArms(
     `[CONFLICT] WAR DECLARED: ${actor.name.toUpperCase()} LAUNCHES MILITARY OFFENSIVE AGAINST ${target.name.toUpperCase()}`,
   );
 
-  // Bring in puppets & evaluate ALLY / GUARANTEE / NATO Article 5 commitments (respecting nato_opted_out & alliance splits)
-  const targetInNato = NATO_MEMBERS.has(target.id) && !target.flags.nato_opted_out?.value;
-  const actorInNato = NATO_MEMBERS.has(actor.id) && !actor.flags.nato_opted_out?.value;
-  const isNatoTarget = targetInNato && !actorInNato;
-
-  for (const third of Object.values(state.nations)) {
-    if (!third.alive || third.id === actor.id || third.id === target.id) continue;
-
-    // Actor's puppets join actor (unless bound by an active truce)
-    if (
-      third.puppetOf === actor.id &&
-      !areAtWar(state, third.id, target.id) &&
-      !hasActiveTruce(state, third.id, target.id)
-    ) {
+  for (const { nation: third, answer, isNatoAlly } of answers) {
+    if (answer === "JOINS_ATTACKER") {
       openWarBetweenPair(state, third.id, target.id);
-      continue;
-    }
-
-    // Target's puppets join target (unless bound by an active truce)
-    if (
-      third.puppetOf === target.id &&
-      !areAtWar(state, third.id, actor.id) &&
-      !hasActiveTruce(state, third.id, actor.id)
-    ) {
+    } else if (answer === "JOINS_TARGET" && third.puppetOf === target.id) {
       openWarBetweenPair(state, actor.id, third.id);
-      continue;
-    }
-
-    if (areAtWar(state, third.id, actor.id) || areAllied(state, third.id, actor.id)) continue;
-
-    const edgeToTarget = getEdge(state, third.id, target.id);
-    const isGuarantor = edgeToTarget.guarantee;
-    const isAlly = areAllied(state, third.id, target.id);
-    const thirdInNato =
-      NATO_MEMBERS.has(third.id) &&
-      !third.flags.nato_opted_out?.value &&
-      !hasActiveAllianceSplitFlag(state, third.id, target.id);
-    const isNatoAlly = isNatoTarget && thirdInNato;
-
-    if (!isGuarantor && !isAlly && !isNatoAlly) continue;
-
-    const truceBlocking = hasActiveTruce(state, third.id, actor.id);
-    let honorsPact = false;
-
-    if (!truceBlocking) {
-      if (isNatoAlly) {
-        const usaReluctant =
-          third.id === "USA" && state.natoCohesion < 40 && third.alignY < -50;
-        honorsPact =
-          !usaReluctant &&
-          (state.natoCohesion >= 42 || third.credibility * 65 + state.natoCohesion * 0.6 >= 58);
-      } else {
-        honorsPact = third.credibility >= 0.45;
-      }
-    }
-
-    if (honorsPact) {
+    } else if (answer === "JOINS_TARGET") {
       openWarBetweenPair(state, third.id, actor.id);
       third.credibility = clamp(third.credibility + 0.04, 0.2, 1.2);
       addGlobalEscalation(
@@ -2868,6 +2903,7 @@ function stepAICeasefireProposalsToPlayer(state: GameState): void {
 
   const lastGlobalDay = Number(state.worldFlags.last_ai_ceasefire_offer_day ?? -999);
   if (state.day - lastGlobalDay < 30) return;
+  const unitPower = sumUnitPower(state);
 
   for (const aiNat of Object.values(state.nations)) {
     if (!aiNat.alive || aiNat.id === playerId) continue;
@@ -2891,8 +2927,8 @@ function stepAICeasefireProposalsToPlayer(state: GameState): void {
       : Math.max(0, state.day - startedDay);
     if (conflictDays < 14) continue;
 
-    const aiPower = computeCeasefireMilitaryPower(state, aiNat.id, playerId);
-    const playerPower = computeCeasefireMilitaryPower(state, playerId, aiNat.id);
+    const aiPower = computeCeasefireMilitaryPower(state, aiNat.id, playerId, unitPower);
+    const playerPower = computeCeasefireMilitaryPower(state, playerId, aiNat.id, unitPower);
     const playerHoldsOfAi = computeOccupiedTerritoryShare(state, aiNat.id, playerId);
     const aiHoldsOfPlayer = computeOccupiedTerritoryShare(state, playerId, aiNat.id);
 

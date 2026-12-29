@@ -501,6 +501,8 @@ interface EventOptionSpec {
   readonly badges: EventOptionPreview["badges"];
   readonly lockedReason?: (state: GameState, nation: NationState, ctx: EventContext) => string | undefined;
   readonly aiWeight: (state: GameState, nation: NationState, ctx: EventContext) => number;
+  /** The nation this option declares full war on, if it does. */
+  readonly startsWarWith?: (state: GameState, nation: NationState) => NationId | null;
   readonly apply: (state: GameState, nation: NationState, ctx: EventContext) => void;
 }
 
@@ -1910,6 +1912,7 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
           { text: "+High Infamy", tone: "negative" },
         ],
         aiWeight: () => 22,
+        startsWarWith: (state) => (checkEscalateToTotalWar(state, "CHN", "TWN").ok ? "TWN" : null),
         apply: (state, chn) => {
           if (chn.mobilizationTier < 2) chn.mobilizationTier = 2;
           shockSpotPrice(state, "CHIP", 1.65);
@@ -2097,6 +2100,8 @@ const EVENT_TEMPLATES: readonly EventTemplate[] = [
               ? 60
               : 38;
           },
+          startsWarWith: (s, actor) =>
+            invasion && checkEscalateToTotalWar(s, actor.id, "CHN").ok ? "CHN" : null,
           apply: (s, actor) => {
             actor.credibility = clamp(actor.credibility + 0.2, 0.2, 1.2);
             actor.stockpile.ENG = Math.min(actor.stockpileCap.ENG, actor.stockpile.ENG + 15);
@@ -3785,6 +3790,23 @@ function fireEventForNation(
 
   resolveTemplateWithWeightsForAI(state, template, nation, ctx);
   return true;
+}
+
+/** The nation that answering `popup` with `optionId` would declare full war on, or null. */
+export function findWarTargetOfOption(
+  state: GameState,
+  popup: ActivePopupEvent,
+  optionId: string,
+): NationId | null {
+  const nation = state.nations[popup.targetNationId];
+  if (!nation) return null;
+  if (popup.eventId === "DIPLO_ULTIMATUM_DEFIED") {
+    return optionId === "LAUNCH_INVASION"
+      ? String(popup.context?.["targetId"] ?? popup.counterpartyId ?? "")
+      : null;
+  }
+  const options = TEMPLATE_BY_ID[popup.eventId]?.buildOptions(state, nation, { ...popup.context });
+  return options?.find((option) => option.id === optionId)?.startsWarWith?.(state, nation) ?? null;
 }
 
 function applyPopupOptionResolution(state: GameState, popup: ActivePopupEvent, optionId: string): boolean {
