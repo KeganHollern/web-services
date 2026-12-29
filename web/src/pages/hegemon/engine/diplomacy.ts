@@ -5,6 +5,7 @@ import {
   NATO_MEMBERS,
   UNIT_BLUEPRINTS,
 } from "../data/scenario-2024";
+import { createCallJudge, type CallJudge } from "./ally-calls";
 import {
   areAlliedOrPartner,
   areAtFullWar,
@@ -88,6 +89,7 @@ import type {
 import {
   addRegionalSupportForUnitType,
   computeUnitTechBonuses,
+  endWarWithStance,
   getTerritoryControllerAt,
   repatriateStrandedUnits,
 } from "./warfare";
@@ -244,13 +246,15 @@ export function areAllied(state: GameState, a: NationId, b: NationId): boolean {
 }
 
 /**
- * Evaluates whether `actorId` can call allied nation `allyId` into `actorId`'s active war against `enemyId`.
+ * Evaluates whether `actorId` can call allied nation `allyId` into `actorId`'s active war against `enemyId`, and whether
+ * the ally would come. Pass one `judge` from `createCallJudge` when asking many times in a row.
  */
 export function checkCallAllyToWar(
   state: GameState,
   actorId: NationId,
   allyId: NationId,
   enemyId: NationId,
+  judge?: CallJudge,
 ): { ok: boolean; reason?: string } {
   if (actorId === allyId || allyId === enemyId || actorId === enemyId) {
     return { ok: false, reason: "Invalid target" };
@@ -281,9 +285,13 @@ export function checkCallAllyToWar(
     if (ally.warExhaustion >= 82 || ally.stability < 18) {
       return { ok: false, reason: "Exhausted" };
     }
-    if (getEdge(state, allyId, actorId).relation < 10) {
+    const toCaller = getEdge(state, allyId, actorId);
+    if (toCaller.relation < 10) {
       return { ok: false, reason: "Low trust" };
     }
+    const wouldJoin = judge ?? createCallJudge(state, actorId);
+    const answer = wouldJoin(ally, enemy, toCaller, getEdge(state, allyId, enemyId));
+    if (!answer.joins) return { ok: false, reason: answer.reason };
   }
   return { ok: true };
 }
@@ -1269,6 +1277,7 @@ function stepEmergentDefensiveCoalitions(state: GameState, nationIds: readonly N
         eBA.fundingSeparatists = false;
 
         if (Math.abs(mA.alignX - mB.alignX) <= 85 || eAB.relation >= 10) {
+          if (eAB.stance !== "ALLY" && eBA.stance !== "ALLY") eAB.alliedSinceDay = eBA.alliedSinceDay = state.day;
           eAB.stance = "ALLY";
           eBA.stance = "ALLY";
         } else if (eAB.stance !== "ALLY") {
@@ -1377,6 +1386,7 @@ function stepProxyOperations(state: GameState, nationIds: readonly NationId[]): 
                   const e2 = ensureEdge(state, targetId, insurgentOwnerId);
                   e1.stance = "DECLARED_WAR";
                   e2.stance = "DECLARED_WAR";
+                  e1.warStartedBy = e2.warStartedBy = targetId;
                 }
               } else {
                 for (const otherId of nationIds) {
@@ -1509,6 +1519,7 @@ function stepOccupations(state: GameState): void {
               const e2 = ensureEdge(state, nation.id, occupiedId);
               e1.stance = "DECLARED_WAR";
               e2.stance = "DECLARED_WAR";
+              e1.warStartedBy = e2.warStartedBy = nation.id;
               e1.truceUntilTick = 0;
               e2.truceUntilTick = 0;
             }
@@ -1891,12 +1902,19 @@ export function computeBilateralWarComparison(
   };
 }
 
-function openWarBetweenPair(state: GameState, attackerId: NationId, defenderId: NationId): void {
+function openWarBetweenPair(
+  state: GameState,
+  attackerId: NationId,
+  defenderId: NationId,
+  startedBy: NationId | undefined,
+): void {
   if (attackerId === defenderId || hasActiveTruce(state, attackerId, defenderId)) return;
   const e1 = ensureEdge(state, attackerId, defenderId);
   const e2 = ensureEdge(state, defenderId, attackerId);
   e1.stance = "DECLARED_WAR";
   e2.stance = "DECLARED_WAR";
+  e1.warStartedBy = startedBy;
+  e2.warStartedBy = startedBy;
   e1.conflictStartedDay = undefined;
   e2.conflictStartedDay = undefined;
   clearHostilitiesBorderBaseline(state, attackerId, defenderId);
@@ -2019,7 +2037,7 @@ export function declareWarWithCallToArms(
   const answers = planCallToArms(state, actor, target);
   state.natoCohesion = getCohesionUnderAttack(state, actor, target);
 
-  openWarBetweenPair(state, actor.id, target.id);
+  openWarBetweenPair(state, actor.id, target.id, actor.id);
   addWorldInfamyAndOpinionShift(state, actor.id, 24, -25, {
     scope: "TOTAL_WAR",
     targetId: target.id,
@@ -2047,11 +2065,11 @@ export function declareWarWithCallToArms(
 
   for (const { nation: third, answer, isNatoAlly } of answers) {
     if (answer === "JOINS_ATTACKER") {
-      openWarBetweenPair(state, third.id, target.id);
+      openWarBetweenPair(state, third.id, target.id, third.id);
     } else if (answer === "JOINS_TARGET" && third.puppetOf === target.id) {
-      openWarBetweenPair(state, actor.id, third.id);
+      openWarBetweenPair(state, actor.id, third.id, actor.id);
     } else if (answer === "JOINS_TARGET") {
-      openWarBetweenPair(state, third.id, actor.id);
+      openWarBetweenPair(state, third.id, actor.id, actor.id);
       third.credibility = clamp(third.credibility + 0.04, 0.2, 1.2);
       addGlobalEscalation(
         state,
@@ -2450,6 +2468,14 @@ function resolvePeaceDealInternal(
       el.truceUntilTick = truceTicks;
       ev.conflictStartedDay = undefined;
       el.conflictStartedDay = undefined;
+
+      // The victor's allies stop fighting a country that is now on their side
+      for (const ally of Object.values(state.nations)) {
+        if (ally.id === victor.id || !areAllied(state, ally.id, victor.id)) continue;
+        if (!areAtWar(state, ally.id, loser.id)) continue;
+        endWarWithStance(state, ally.id, loser.id, "NEUTRAL", 0, PEACE_TRUCE_DAYS);
+        transferGridControl(state, ally.id, loser.id, ally.id);
+      }
 
       addWorldInfamyAndOpinionShift(state, victor.id, 18, -18, {
         scope: "ANNEXATION",
@@ -3598,6 +3624,8 @@ export function executeDiploCommand(
       const e2 = ensureEdge(state, targetId, actorId);
       e1.stance = "ALLY";
       e2.stance = "ALLY";
+      e1.alliedSinceDay = state.day;
+      e2.alliedSinceDay = state.day;
       e1.guarantee = true;
       e2.guarantee = true;
       e1.tariffExtra = 0;
@@ -3977,8 +4005,9 @@ export function executeDiploCommand(
             (nid) => state.nations[nid]?.alive && areAtWar(state, actorId, nid),
           );
 
+      const judge = createCallJudge(state, actorId);
       const eligibleEnemies = candidateEnemies.filter(
-        (enemyId) => checkCallAllyToWar(state, actorId, targetId, enemyId).ok,
+        (enemyId) => checkCallAllyToWar(state, actorId, targetId, enemyId, judge).ok,
       );
       if (eligibleEnemies.length === 0) return;
 
@@ -3994,7 +4023,10 @@ export function executeDiploCommand(
         const enemy = state.nations[enemyId];
         if (!enemy || !enemy.alive) continue;
 
-        openWarBetweenPair(state, targetId, enemyId);
+        // Joining one side of a war is not starting it, unless that side did
+        const starterId = getEdge(state, actorId, enemyId).warStartedBy;
+        const startedBy = starterId === actorId ? targetId : starterId && enemyId;
+        openWarBetweenPair(state, targetId, enemyId, startedBy);
 
         // Also bring in any puppets of the joining ally
         for (const sub of Object.values(state.nations)) {
@@ -4005,7 +4037,7 @@ export function executeDiploCommand(
             !areAtWar(state, sub.id, enemyId) &&
             !hasActiveTruce(state, sub.id, enemyId)
           ) {
-            openWarBetweenPair(state, sub.id, enemyId);
+            openWarBetweenPair(state, sub.id, enemyId, startedBy === targetId ? sub.id : startedBy);
           }
         }
 

@@ -237,6 +237,10 @@ export class Canvas2DMapRenderer implements MapViewportRenderer {
       flPath: Path2D | null;
     }
   >();
+  private readonly sidePathCache = new WeakMap<
+    OccupationContourSnapshot,
+    { area: Path2D | null; front: Path2D | null }
+  >();
   private readonly hostilityZoneCache = new Map<
     string,
     {
@@ -1261,86 +1265,25 @@ export class Canvas2DMapRenderer implements MapViewportRenderer {
               openedWarClip = true;
             }
 
+            // Allies' land is drawn as one area, by the one who holds the most of it
+            if (contour.sideLeadId && contour.sideLeadId !== contour.occupierId) continue;
+            const side = contour.sideLeadId
+              ? occGrid.cachedContours.filter((other) => other.sideLeadId === contour.sideLeadId)
+              : [contour];
+
             // Plain fills and a thin front keep these two modes readable
             if (!hud.isLobby && (hud.mapMode === "RESISTANCE" || hud.mapMode === "RESOURCES")) {
-              if (cachedPaths.polyPath) {
-                ctx.fillStyle = this.getHeldLandFill(state, hud, contour.occupierId, cid);
-                ctx.fill(cachedPaths.polyPath);
-              }
-              if (cachedPaths.flPath) {
+              this.fillSide(ctx, contour, side, (part) => this.getHeldLandFill(state, hud, part.occupierId, cid));
+              const { front } = this.getSidePaths(contour, side);
+              if (front) {
                 ctx.strokeStyle = CREAM;
                 ctx.lineWidth = 1.2 / scale;
-                ctx.stroke(cachedPaths.flPath);
+                ctx.stroke(front);
               }
               continue;
             }
 
-            const isPlayerOcc = !hud.isLobby && contour.occupierId === state.playerNationId;
-            let occColor = contour.color;
-            if (hud.isLobby) {
-              if (contour.occupierId === "RUS") occColor = RED;
-              else if (contour.occupierId === "UKR") occColor = AMBER;
-            } else if (isPlayerOcc) {
-              occColor = SOVEREIGN_BLUE;
-            } else if (this.isAtWarWithPlayer(state, contour.occupierId)) {
-              occColor = RED;
-            } else if (this.isInHostilitiesWithPlayer(state, contour.occupierId)) {
-              occColor = "#fb923c";
-            } else if (this.isAlliedWithPlayer(state, contour.occupierId)) {
-              occColor = TEAL;
-            }
-
-            // 1) Wartime occupier polygons: diagonal 45-degree hatch
-            if (cachedPaths.polyPath) {
-              const pat = this.getHatchPattern(ctx, occColor);
-              if (pat) {
-                if (typeof DOMMatrix !== "undefined") {
-                  pat.setTransform(new DOMMatrix().scale(1 / scale, 1 / scale));
-                }
-                ctx.fillStyle = pat;
-              } else {
-                ctx.fillStyle = hexToRgba(occColor, 0.45);
-              }
-              ctx.fill(cachedPaths.polyPath);
-            }
-
-            // 2) Encircled pockets with pulsing crimson outline (only during active combat)
-            if (cachedPaths.pocketPath) {
-              ctx.fillStyle = `rgba(255, 82, 54, ${0.14 + 0.12 * breath})`;
-              ctx.fill(cachedPaths.pocketPath);
-              ctx.strokeStyle = RED;
-              ctx.lineWidth = (1.6 + 0.9 * breath) / scale;
-              ctx.setLineDash([5 / scale, 3 / scale]);
-              ctx.stroke(cachedPaths.pocketPath);
-              ctx.setLineDash([]);
-            }
-
-            // 3) Active war: breathing glowing --red frontline + combat sparks
-            if (cachedPaths.flPath) {
-              ctx.lineCap = "round";
-              ctx.lineJoin = "round";
-
-              const heat = clamp(0.35 + contour.intensity * 0.65, 0.35, 1);
-
-              // Outer crimson combat glow
-              ctx.strokeStyle = `rgba(255, 82, 54, ${(0.28 + 0.24 * breath) * heat})`;
-              ctx.lineWidth = (6.5 + 3.5 * breath) / scale;
-              ctx.stroke(cachedPaths.flPath);
-
-              // Mid crimson core
-              ctx.strokeStyle = RED;
-              ctx.lineWidth = (2.3 + 0.8 * breath) / scale;
-              ctx.stroke(cachedPaths.flPath);
-
-              // Hot inner filament
-              ctx.strokeStyle = CREAM;
-              ctx.lineWidth = 0.9 / scale;
-              ctx.stroke(cachedPaths.flPath);
-
-              if (contour.intensity > 0.04) {
-                this.renderFrontlineSparks(ctx, contour.frontlines, contour.intensity, scale, nowMs);
-              }
-            }
+            this.renderWarOccupation(ctx, state, hud, contour, side, scale, breath, nowMs);
           }
 
           if (openedWarClip) {
@@ -1503,6 +1446,153 @@ export class Canvas2DMapRenderer implements MapViewportRenderer {
 
       ctx.restore();
     }
+  }
+
+  /** The land one side holds in an enemy country: a single hatched area, coloured by who holds which part, and its front. */
+  private renderWarOccupation(
+    ctx: CanvasRenderingContext2D,
+    state: GameState,
+    hud: HudOverlayState,
+    lead: OccupationContourSnapshot,
+    side: readonly OccupationContourSnapshot[],
+    scale: number,
+    breath: number,
+    nowMs: number,
+  ): void {
+    const { front } = this.getSidePaths(lead, side);
+
+    // 1) Wartime occupier polygons: diagonal 45-degree hatch. The hatch runs on from one holder to the next.
+    this.fillSide(
+      ctx,
+      lead,
+      side,
+      (part) => this.getOccupierColor(state, hud, part),
+      (color) => this.getOccupationFill(ctx, color, scale),
+    );
+
+    // 2) Encircled pockets with pulsing crimson outline (only during active combat)
+    for (const contour of side) {
+      const { pocketPath } = this.getCachedContourPaths(contour);
+      if (!pocketPath) continue;
+      ctx.fillStyle = `rgba(255, 82, 54, ${0.14 + 0.12 * breath})`;
+      ctx.fill(pocketPath);
+      ctx.strokeStyle = RED;
+      ctx.lineWidth = (1.6 + 0.9 * breath) / scale;
+      ctx.setLineDash([5 / scale, 3 / scale]);
+      ctx.stroke(pocketPath);
+      ctx.setLineDash([]);
+    }
+
+    // 3) Active war: breathing glowing --red frontline + combat sparks
+    if (front) {
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+
+      const intensity = Math.max(...side.map((contour) => contour.intensity));
+      const heat = clamp(0.35 + intensity * 0.65, 0.35, 1);
+
+      // Outer crimson combat glow
+      ctx.strokeStyle = `rgba(255, 82, 54, ${(0.28 + 0.24 * breath) * heat})`;
+      ctx.lineWidth = (6.5 + 3.5 * breath) / scale;
+      ctx.stroke(front);
+
+      // Mid crimson core
+      ctx.strokeStyle = RED;
+      ctx.lineWidth = (2.3 + 0.8 * breath) / scale;
+      ctx.stroke(front);
+
+      // Hot inner filament
+      ctx.strokeStyle = CREAM;
+      ctx.lineWidth = 0.9 / scale;
+      ctx.stroke(front);
+
+      for (const contour of side) {
+        if (contour.intensity > 0.04) {
+          this.renderFrontlineSparks(ctx, contour.frontlines, contour.intensity, scale, nowMs);
+        }
+      }
+    }
+  }
+
+  /**
+   * Fills the land a side holds without gaps or overlaps: the lead's color everywhere, except where others hold it.
+   * `toFill` turns a color into what is painted with.
+   */
+  private fillSide(
+    ctx: CanvasRenderingContext2D,
+    lead: OccupationContourSnapshot,
+    side: readonly OccupationContourSnapshot[],
+    colorOf: (part: OccupationContourSnapshot) => string,
+    toFill: (color: string) => CanvasPattern | string = (color) => color,
+  ): void {
+    const { area } = this.getSidePaths(lead, side);
+    if (!area) return;
+    const leadColor = colorOf(lead);
+    const otherParts = new Map<string, Path2D[]>();
+    for (const part of side) {
+      const { polyPath } = this.getCachedContourPaths(part);
+      const color = colorOf(part);
+      if (polyPath && color !== leadColor) otherParts.set(color, [...(otherParts.get(color) ?? []), polyPath]);
+    }
+
+    ctx.save();
+    if (otherParts.size > 0) {
+      const outside = new Path2D();
+      outside.rect(-WORLD_NORM_X, -WORLD_NORM_X, WORLD_NORM_X * 3, WORLD_NORM_X * 3);
+      for (const parts of otherParts.values()) for (const part of parts) outside.addPath(part);
+      ctx.clip(outside, "evenodd");
+    }
+    ctx.fillStyle = toFill(leadColor);
+    ctx.fill(area);
+    ctx.restore();
+    if (otherParts.size === 0) return;
+
+    ctx.save();
+    ctx.clip(area);
+    for (const [color, parts] of otherParts) {
+      ctx.fillStyle = toFill(color);
+      for (const part of parts) ctx.fill(part);
+    }
+    ctx.restore();
+  }
+
+  private getOccupierColor(state: GameState, hud: HudOverlayState, contour: OccupationContourSnapshot): string {
+    const { occupierId } = contour;
+    if (hud.isLobby) {
+      if (occupierId === "RUS") return RED;
+      return occupierId === "UKR" ? AMBER : contour.color;
+    }
+    if (occupierId === state.playerNationId) return SOVEREIGN_BLUE;
+    if (this.isAtWarWithPlayer(state, occupierId)) return RED;
+    if (this.isInHostilitiesWithPlayer(state, occupierId)) return "#fb923c";
+    return this.isAlliedWithPlayer(state, occupierId) ? TEAL : contour.color;
+  }
+
+  private getOccupationFill(ctx: CanvasRenderingContext2D, color: string, scale: number): CanvasPattern | string {
+    const pattern = this.getHatchPattern(ctx, color);
+    if (!pattern) return hexToRgba(color, 0.45);
+    if (typeof DOMMatrix !== "undefined") {
+      pattern.setTransform(new DOMMatrix().scale(1 / scale, 1 / scale));
+    }
+    return pattern;
+  }
+
+  /** The outline and the front of everything a side holds, as one path each so nothing is drawn twice where parts meet. */
+  private getSidePaths(
+    lead: OccupationContourSnapshot,
+    side: readonly OccupationContourSnapshot[],
+  ): { area: Path2D | null; front: Path2D | null } {
+    const own = this.getCachedContourPaths(lead);
+    if (side.length === 1) return { area: own.polyPath, front: own.flPath };
+    const existing = this.sidePathCache.get(lead);
+    if (existing) return existing;
+    const front = side.flatMap((contour) => contour.frontlines);
+    const built = {
+      area: this.buildNormalizedGeoPolygonsPath(lead.sidePolygons ?? lead.polygons, true),
+      front: front.length > 0 ? this.buildNormalizedGeoPolygonsPath(front, false) : null,
+    };
+    this.sidePathCache.set(lead, built);
+    return built;
   }
 
   private extractScalarIsolineRings(

@@ -70,6 +70,7 @@ import {
   MAX_ENTRENCHMENT,
 } from "./trenches";
 import type {
+  ActivePopupEvent,
   CityId,
   CityState,
   DiploStance,
@@ -159,15 +160,18 @@ export function areAtWar(state: GameState, a: NationId, b: NationId): boolean {
   return areAtFullWar(state, a, b);
 }
 
-function ensureDeclaredWar(state: GameState, a: NationId, b: NationId): void {
+/** Puts two countries at war. If they weren't yet, `aggressorId` is the one who started it. */
+function ensureDeclaredWar(state: GameState, a: NationId, b: NationId, aggressorId: NationId): void {
   if (a === b || areAllied(state, a, b)) return;
   const na = state.nations[a];
   const nb = state.nations[b];
   if (!na || !nb || !na.alive || !nb.alive) return;
 
   const prevAB = na.relations[b];
+  const warStartedBy = areAtFullWar(state, a, b) ? prevAB?.warStartedBy : aggressorId;
   na.relations[b] = {
     stance: "DECLARED_WAR",
+    warStartedBy,
     relation: -100,
     threat: 100,
     tariffExtra: prevAB?.tariffExtra ?? 0.5,
@@ -182,6 +186,7 @@ function ensureDeclaredWar(state: GameState, a: NationId, b: NationId): void {
   const prevBA = nb.relations[a];
   nb.relations[a] = {
     stance: "DECLARED_WAR",
+    warStartedBy,
     relation: -100,
     threat: 100,
     tariffExtra: prevBA?.tariffExtra ?? 0.5,
@@ -194,7 +199,7 @@ function ensureDeclaredWar(state: GameState, a: NationId, b: NationId): void {
   };
 }
 
-function endWarWithStance(
+export function endWarWithStance(
   state: GameState,
   a: NationId,
   b: NationId,
@@ -2292,77 +2297,162 @@ function evaluateCapitulations(state: GameState, candidateVictimIds: Set<NationI
       continue;
     }
 
-    // AI vs AI clean auto-resolution
-    const annex =
-      victor.regimeType === "AUTOCRACY" &&
-      warScore >= 82 &&
-      !victim.isMajor;
-
-    if (annex) {
-      for (const c of Object.values(state.cities)) {
-        if (c.controllerId === victimId) {
-          c.controllerId = victorId;
-          c.siegeProgress = 0;
-          c.siegeWedgesMask = 0;
-          c.siegeAttackerId = undefined;
-        }
-      }
-      ensureOccupationRecord(state, victorId, victimId);
-      for (const u of Object.values(state.units)) {
-        if (u.nationId === victimId) {
-          delete state.units[u.id];
-        }
-      }
-      victim.alive = false;
-      // Land already held by other countries stays theirs
-      transferGridControl(state, victimId, victimId, victorId);
-      for (const enemyId of enemies) {
-        endWarWithStance(state, enemyId, victimId, "NEUTRAL", -25, 1460);
-      }
-      closeConflictsOfEliminatedNation(state, victimId);
-      pushNews(
-        state,
-        "CONFLICT",
-        `${victim.name} capitulates unconditionally; ${victor.name} establishes full military administration.`,
-        undefined,
-        victorId,
-      );
-    } else {
-      // Puppet / aligned armistice settlement
-      victim.puppetOf = victorId;
-      victim.bloc = victor.bloc;
-      victim.alignX = clamp(victor.alignX * 0.85, -100, 100);
-      victim.warExhaustion = Math.min(victim.warExhaustion, 35);
-      victim.warSupport = 0.45;
-      for (const c of Object.values(state.cities)) {
-        if (c.countryId === victimId && c.isCapital) {
-          c.controllerId = victimId;
-          c.siegeProgress = 0;
-          c.siegeWedgesMask = 0;
-          c.siegeAttackerId = undefined;
-        }
-      }
-      for (const enemyId of enemies) {
-        endWarWithStance(
-          state,
-          enemyId,
-          victimId,
-          enemyId === victorId ? "STRATEGIC_PARTNER" : "NEUTRAL",
-          enemyId === victorId ? 55 : 0,
-          1460,
-        );
-      }
-      pushNews(
-        state,
-        "CONFLICT",
-        `${victim.name} signs armistice with ${victor.name}, installing an aligned government.`,
-        undefined,
-        victorId,
-      );
+    if (enemies.includes(state.playerNationId)) {
+      askPlayerToAcceptSurrender(state, victim, victor, warScore, remainingCoreCities);
+      continue;
     }
+    settleSurrender(state, victim, victor, warScore);
   }
   state.defcon = getWorldHighestNuclearDefcon(state);
   repatriateStrandedUnits(state);
+}
+
+const ALLY_SURRENDER_EVENT_ID = "SURRENDER_TO_ALLY";
+
+function takesOverWhenWinning(victor: NationState, victim: NationState, warScore: number): boolean {
+  return victor.regimeType === "AUTOCRACY" && warScore >= 82 && !victim.isMajor;
+}
+
+/** A surrender to one of the player's allies would end the player's war too, so it only goes ahead if they agree. */
+function askPlayerToAcceptSurrender(
+  state: GameState,
+  victim: NationState,
+  victor: NationState,
+  warScore: number,
+  citiesLeft: number,
+): void {
+  const isAsking = state.activeEvents.some(
+    (event) => event.eventId === ALLY_SURRENDER_EVENT_ID && event.counterpartyId === victim.id,
+  );
+  if (isAsking) return;
+  const fate = takesOverWhenWinning(victor, victim, warScore)
+    ? `${victor.name} takes the rest of ${victim.name}`
+    : `${victim.name} becomes a puppet of ${victor.name}`;
+  state.activeEvents.push({
+    uid: `evt_surrender_${victim.id}_${state.tick}`,
+    eventId: ALLY_SURRENDER_EVENT_ID,
+    targetNationId: state.playerNationId,
+    counterpartyId: victim.id,
+    title: `${victim.name} Surrenders to ${victor.name}`,
+    description: `Accepting also ends your war: you keep the land you hold, and ${fate}.`,
+    category: "MILITARY",
+    urgency: "MAJOR",
+    createdDay: state.day,
+    expiresDay: state.day + 6,
+    defaultOptionId: "KEEP_FIGHTING",
+    options: [
+      {
+        id: "ACCEPT_SURRENDER",
+        label: "End the War",
+        subtext: `End the war with ${victim.name}.`,
+        badges: [
+          { text: "Keep Your Land", tone: "positive" },
+          { text: "4-Year Truce", tone: "neutral" },
+        ],
+      },
+      {
+        id: "KEEP_FIGHTING",
+        label: "Keep Fighting",
+        subtext: `Stay at war with ${victim.name}.`,
+        badges: [{ text: "War Continues", tone: "warning" }],
+      },
+    ],
+    context: { victorId: victor.id, warScore, citiesLeft },
+  });
+}
+
+/** Carries out the player's answer to a surrender to one of their allies. Returns false if `popup` is something else. */
+export function answerSurrenderToAlly(state: GameState, popup: ActivePopupEvent, optionId: string): boolean {
+  if (popup.eventId !== ALLY_SURRENDER_EVENT_ID) return false;
+  const victim = state.nations[popup.counterpartyId ?? ""];
+  const victor = state.nations[String(popup.context?.victorId)];
+  if (!victim?.alive || !areAtFullWar(state, victim.id, state.playerNationId)) return true;
+  if (optionId === "ACCEPT_SURRENDER" && victor?.alive && areAtFullWar(state, victim.id, victor.id)) {
+    settleSurrender(state, victim, victor, Number(popup.context?.warScore));
+    state.defcon = getWorldHighestNuclearDefcon(state);
+    repatriateStrandedUnits(state);
+  } else {
+    victim.flags.peace_rejected_until_day = { value: state.day + 45, setOnDay: state.day };
+    victim.flags.peace_rejected_cities_left = { value: Number(popup.context?.citiesLeft), setOnDay: state.day };
+  }
+  return true;
+}
+
+/** `victim` gives up: it hands back what it took, and `victor` annexes it or makes it a puppet. Ends all its wars. */
+function settleSurrender(state: GameState, victim: NationState, victor: NationState, warScore: number): void {
+  const victimId = victim.id;
+  const victorId = victor.id;
+  const enemies = Object.values(state.nations)
+    .filter((other) => other.alive && areAtFullWar(state, victimId, other.id))
+    .map((other) => other.id);
+
+  for (const enemyId of enemies) {
+    for (const city of Object.values(state.cities)) {
+      if (city.countryId === enemyId && city.controllerId === victimId) handOverCity(city, enemyId);
+    }
+    transferGridControl(state, enemyId, victimId, enemyId);
+  }
+
+  if (takesOverWhenWinning(victor, victim, warScore)) {
+    for (const c of Object.values(state.cities)) {
+      if (c.controllerId === victimId) handOverCity(c, victorId);
+    }
+    ensureOccupationRecord(state, victorId, victimId);
+    for (const u of Object.values(state.units)) {
+      if (u.nationId === victimId) {
+        delete state.units[u.id];
+      }
+    }
+    victim.alive = false;
+    // Land already held by other countries stays theirs
+    transferGridControl(state, victimId, victimId, victorId);
+    for (const enemyId of enemies) {
+      endWarWithStance(state, enemyId, victimId, "NEUTRAL", -25, 1460);
+    }
+    closeConflictsOfEliminatedNation(state, victimId);
+    pushNews(
+      state,
+      "CONFLICT",
+      `${victim.name} capitulates unconditionally; ${victor.name} establishes full military administration.`,
+      undefined,
+      victorId,
+    );
+  } else {
+    // Puppet / aligned armistice settlement
+    victim.puppetOf = victorId;
+    victim.bloc = victor.bloc;
+    victim.alignX = clamp(victor.alignX * 0.85, -100, 100);
+    victim.warExhaustion = Math.min(victim.warExhaustion, 35);
+    victim.warSupport = 0.45;
+    for (const c of Object.values(state.cities)) {
+      const isPlayerHeld = c.controllerId === state.playerNationId;
+      if (c.countryId === victimId && c.isCapital && !isPlayerHeld) handOverCity(c, victimId);
+    }
+    for (const enemyId of enemies) {
+      endWarWithStance(
+        state,
+        enemyId,
+        victimId,
+        enemyId === victorId ? "STRATEGIC_PARTNER" : "NEUTRAL",
+        enemyId === victorId ? 55 : 0,
+        1460,
+      );
+    }
+    pushNews(
+      state,
+      "CONFLICT",
+      `${victim.name} signs armistice with ${victor.name}, installing an aligned government.`,
+      undefined,
+      victorId,
+    );
+  }
+}
+
+function handOverCity(city: CityState, newControllerId: NationId): void {
+  city.controllerId = newControllerId;
+  city.siegeProgress = 0;
+  city.siegeWedgesMask = 0;
+  city.siegeAttackerId = undefined;
 }
 
 function triggerLaunchOnWarningRetaliation(
@@ -2380,7 +2470,7 @@ function triggerLaunchOnWarningRetaliation(
   }
 
   victim.nuclearAuthorized = true;
-  ensureDeclaredWar(state, victimId, aggressorId);
+  ensureDeclaredWar(state, victimId, aggressorId, aggressorId);
 
   // Originate retaliatory nuclear triad strikes from controlled cities & carrier strike groups
   const origins: GeoPoint[] = [];
@@ -6855,7 +6945,7 @@ export function executeWarfareCommand(
           state.defcon = 1;
           nation.defcon = 1;
           state.globalEscalation = 100;
-          ensureDeclaredWar(state, actorId, targetNationId);
+          ensureDeclaredWar(state, actorId, targetNationId, actorId);
         }
         return true;
       }
@@ -6991,7 +7081,7 @@ export function executeWarfareCommand(
         state.defcon = 1;
         nation.defcon = 1;
         state.globalEscalation = 100;
-        ensureDeclaredWar(state, actorId, resolvedEnemyId);
+        ensureDeclaredWar(state, actorId, resolvedEnemyId, actorId);
       }
 
       return true;

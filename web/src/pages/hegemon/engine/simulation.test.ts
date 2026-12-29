@@ -731,6 +731,10 @@ describe("Hegemon Nov 2024 Grand Strategy Engine & UI", () => {
     });
     expect(areAtWar(rusState, "RUS", "UKR")).toBe(true);
     expect(areAtWar(rusState, "BLR", "UKR")).toBe(false);
+    // By now Russia has attacked twice and faces most of NATO, so Belarus only comes if it has no choice
+    expect(areAtWar(rusState, "USA", "RUS")).toBe(true);
+    expect(checkCallAllyToWar(rusState, "RUS", "BLR", "UKR").ok).toBe(false);
+    rusState.nations.BLR.puppetOf = "RUS";
     expect(checkCallAllyToWar(rusState, "RUS", "BLR", "UKR").ok).toBe(true);
     applyGameCommand(rusState, "RUS", {
       type: "DIPLO_ACTION",

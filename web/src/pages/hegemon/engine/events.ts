@@ -56,6 +56,7 @@ import type {
   UnitState,
   UnitType,
 } from "./types";
+import { answerSurrenderToAlly } from "./warfare";
 
 const START_DATE_UTC_MS = Date.UTC(2024, 10, 6); // 2024-11-06T00:00:00Z
 const MS_PER_DAY = 86_400_000;
@@ -223,6 +224,11 @@ function adjustBilateral(
       resolvedStance !== "NEUTRAL"
     ) {
       return;
+    }
+    if (resolvedStance !== edgeAB.stance) {
+      // Nobody in particular starts a war that comes out of an event
+      if (resolvedStance === "DECLARED_WAR") edgeAB.warStartedBy = edgeBA.warStartedBy = undefined;
+      if (resolvedStance === "ALLY") edgeAB.alliedSinceDay = edgeBA.alliedSinceDay = state.day;
     }
     edgeAB.stance = resolvedStance;
     edgeBA.stance = resolvedStance;
@@ -3813,6 +3819,8 @@ function applyPopupOptionResolution(state: GameState, popup: ActivePopupEvent, o
   const nation = state.nations[popup.targetNationId];
   if (!nation || !nation.alive) return true;
 
+  if (answerSurrenderToAlly(state, popup, optionId)) return true;
+
   if (popup.eventId === "DIPLO_PROPOSAL_CEASEFIRE") {
     const senderId = String(popup.counterpartyId ?? popup.context?.["senderId"] ?? "");
     const sender = state.nations[senderId];
@@ -3867,6 +3875,8 @@ function applyPopupOptionResolution(state: GameState, popup: ActivePopupEvent, o
         const e2 = getOrCreateEdge(sender, nation.id);
         e1.stance = "ALLY";
         e2.stance = "ALLY";
+        e1.alliedSinceDay = state.day;
+        e2.alliedSinceDay = state.day;
         e1.guarantee = true;
         e2.guarantee = true;
         e1.tariffExtra = 0;

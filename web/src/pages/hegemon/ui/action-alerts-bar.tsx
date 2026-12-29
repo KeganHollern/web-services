@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 
 import { TECH_CATALOG } from "../data/scenario-2024";
+import { createCallJudge } from "../engine/ally-calls";
 import {
   areAtFullWar,
   areHostileOrAtWar,
@@ -140,10 +141,11 @@ export function ActionAlertsBar({
     if (isAtWar) {
       let firstWarEnemyWithAllies: NationId | null = null;
       const callableAllySet = new Set<NationId>();
+      const callJudge = createCallJudge(state, player.id);
       for (const other of Object.values(state.nations)) {
         if (!other.alive || other.id === player.id) continue;
         for (const enemyId of warEnemyIds) {
-          if (checkCallAllyToWar(state, player.id, other.id, enemyId).ok) {
+          if (checkCallAllyToWar(state, player.id, other.id, enemyId, callJudge).ok) {
             callableAllySet.add(other.id);
             if (!firstWarEnemyWithAllies) firstWarEnemyWithAllies = enemyId;
           }

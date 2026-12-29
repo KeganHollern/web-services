@@ -35,6 +35,7 @@ import {
   WARHEAD_BUILD_MIL_IC,
   WARHEAD_BUILD_MIN,
 } from "../data/scenario-2024";
+import { createCallJudge } from "../engine/ally-calls";
 import {
   areAlliedOrPartner,
   areAtFullWar,
@@ -677,14 +678,16 @@ export function CommandSidebar({
     !isConflict &&
     eligibleVolunteerUnits.length > 0;
 
+  const callJudge = isWar || isAlly ? createCallJudge(state, player.id) : undefined;
   const uncalledAlliesForWar =
     isWar && target
       ? allyCountryIds
           .filter((aid) => !areAtFullWar(state, aid, target.id))
           .map((aid) => ({
             ally: state.nations[aid]!,
-            check: checkCallAllyToWar(state, player.id, aid, target.id),
+            check: checkCallAllyToWar(state, player.id, aid, target.id, callJudge),
           }))
+          .sort((a, b) => Number(b.check.ok) - Number(a.check.ok))
       : [];
   const readyAlliesForWar = uncalledAlliesForWar.filter((x) => x.check.ok);
 
@@ -694,7 +697,7 @@ export function CommandSidebar({
           .filter((eid) => !areAtFullWar(state, target.id, eid))
           .map((eid) => ({
             enemy: state.nations[eid]!,
-            check: checkCallAllyToWar(state, player.id, target.id, eid),
+            check: checkCallAllyToWar(state, player.id, target.id, eid, callJudge),
           }))
       : [];
   const readyWarsForAlly = unjoinedWarsForAlly.filter((x) => x.check.ok);

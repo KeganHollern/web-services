@@ -212,6 +212,10 @@ export interface BilateralEdge {
   truceUntilTick: number;
   cooldownUntilTick: number;
   conflictStartedDay?: number;
+  /** Who declared the war these two are in. */
+  warStartedBy?: NationId;
+  /** Day the alliance was signed. Missing for alliances from before the campaign. */
+  alliedSinceDay?: number;
   frozenBorderChains?: GeoPoint[][];
   frozenOccupiedPolygons?: GeoPoint[][];
 }
@@ -438,6 +442,10 @@ export interface OccupationContourSnapshot {
   frontlines: GeoPoint[][]; // Interior contested boundary curves
   pockets: GeoPoint[][]; // Encircled disconnected contours
   intensity: number; // 0..1 active combat heat
+  /** Set when allies hold this land together: the one with the most of it. */
+  sideLeadId?: NationId;
+  /** Outline of all the land the allies hold together, kept with the one who has the most of it. */
+  sidePolygons?: GeoPoint[][];
 }
 
 export interface SerializedOccupationGrid {

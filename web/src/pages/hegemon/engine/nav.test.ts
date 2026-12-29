@@ -379,6 +379,7 @@ describe("Land & Ocean Pathfinding and Sovereign Border Locks", () => {
     expect(Object.keys(state.strikes).length).toBe(0);
 
     // 3) Call Poland into the war (CALL_TO_ARMS): now USA and POL are co-belligerents and fight together!
+    state.nations.USA.relations.BLR.warStartedBy = "BLR"; // Poland would not follow the USA into an attack
     applyGameCommand(state, "USA", {
       type: "DIPLO_ACTION",
       targetNationId: "POL",
