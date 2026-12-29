@@ -25,6 +25,7 @@ import {
   isNationDisruptingChokepoint,
   minDistanceToChainsKm,
   resolveBorderHosts,
+  isPartisanFoe,
 } from "../engine/conflict";
 import {
   clamp,
@@ -3722,7 +3723,7 @@ export class Canvas2DMapRenderer implements MapViewportRenderer {
           areHostileOrAtWar(state, lobbySel, unit.nationId);
         if (!isLobbyRelevant) continue;
       } else {
-        const isHostileInsurgent = Boolean(unit.isInsurgent && player?.occupations[unit.nationId]);
+        const isHostileInsurgent = isPartisanFoe(state, state.playerNationId, unit);
         const shouldShow =
           isOwn ||
           atWarWithPlayer ||
@@ -4000,7 +4001,7 @@ export class Canvas2DMapRenderer implements MapViewportRenderer {
         !isAlly &&
         !isBackedByPlayer &&
         foesOfPlayerBacked.has(unit.nationId);
-      const isHostileInsurgent = Boolean(!hud.isLobby && unit.isInsurgent && player?.occupations[unit.nationId]);
+      const isHostileInsurgent = !hud.isLobby && isPartisanFoe(state, state.playerNationId, unit);
       const isSelected = selectedSet.has(unit.id);
       const isEngaged = Boolean(
         !hud.isLobby &&

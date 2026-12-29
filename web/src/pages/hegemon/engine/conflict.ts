@@ -21,6 +21,7 @@ import type {
   NationState,
   StrategicCyberOpId,
   ResourceKey,
+  UnitState,
 } from "./types";
 
 export const BORDER_CONFLICT_AOE_KM = 215;
@@ -1922,6 +1923,30 @@ export function canEngageAtPoint(
   if (!isInConflictZoneAoE(state, a, b, posA)) return false;
   if (posB && !isInConflictZoneAoE(state, a, b, posB)) return false;
   return true;
+}
+
+/** Who partisans rose up against: the country holding the land under them. Null for ordinary troops and partisans on their own side's land. */
+function getPartisanTarget(state: GameState, unit: UnitState): NationId | null {
+  if (!unit.isInsurgent || unit.atSea) return null;
+  const ownerId = resolveLandHostAtPoint(state, unit.pos);
+  const holderId = ownerId && getBaseTerritorySovereign(state, ownerId);
+  return !holderId || areAlliedOrPartner(state, holderId, unit.nationId) ? null : holderId;
+}
+
+/** Partisans fight whoever holds the land they rose up in, and its allies, even when the countries are at peace. */
+export function isPartisanFoe(state: GameState, nationId: NationId, unit: UnitState): boolean {
+  const holderId = getPartisanTarget(state, unit);
+  if (!holderId || areAlliedOrPartner(state, nationId, unit.nationId)) return false;
+  return nationId === holderId || isFormalAlly(state, nationId, holderId);
+}
+
+/** Whether two units may fight, with `a` standing at `posA`. */
+export function canUnitsFight(state: GameState, a: UnitState, b: UnitState, posA: GeoPoint = a.pos): boolean {
+  return (
+    canEngageAtPoint(state, a.nationId, b.nationId, posA, b.pos) ||
+    isPartisanFoe(state, a.nationId, b) ||
+    isPartisanFoe(state, b.nationId, a)
+  );
 }
 
 /**

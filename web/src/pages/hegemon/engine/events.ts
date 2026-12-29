@@ -28,7 +28,7 @@ import {
 } from "./diplomacy";
 import { clamp, clampLat, normalizeLon } from "./geo";
 import { addNationModifier, shockSpotPrice } from "./modifiers";
-import { snapToNearestOcean, snapToNearestPermittedLand } from "./nav";
+import { isPointOnLand, snapToNearestOcean, snapToNearestPermittedLand } from "./nav";
 import { adjustOccupationResistance } from "./occupation";
 import { nextRandom } from "./prng";
 import { breakTradeDeal, describeTradeDeal, signTradeDeal, type TradeQuote } from "./trade";
@@ -411,7 +411,7 @@ function spawnEventUnit(
     if (bp.domain === "NAVAL") {
       const ocean = snapToNearestOcean(placedPos, 20) ?? snapToNearestOcean(placedPos, 48);
       if (ocean) placedPos = { lon: ocean.lon, lat: ocean.lat, altKm: 0 };
-    } else {
+    } else if (!isInsurgent || !isPointOnLand(placedPos)) {
       const land =
         snapToNearestPermittedLand(state, ownerId, placedPos, 16) ??
         snapToNearestPermittedLand(state, ownerId, getNationFocusPos(state, ownerId) ?? placedPos, 24);

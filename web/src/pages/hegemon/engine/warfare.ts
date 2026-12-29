@@ -24,9 +24,11 @@ import {
   canEnterHostileLandAtPoint,
   canLaunchAttackFromHost,
   canLaunchAttackFromPoint,
+  canUnitsFight,
   checkStrategicCyberOpEligibility,
   getWorldHighestNuclearDefcon,
   isInConflictZoneAoE,
+  isPartisanFoe,
 } from "./conflict";
 import { transferGridControl } from "./frontline";
 import {
@@ -2831,6 +2833,8 @@ function bringStrandedUnitsHome(state: GameState): void {
   for (const unit of Object.values(state.units)) {
     const bp = UNIT_BLUEPRINTS[unit.type];
     if (bp.domain === "NAVAL") continue;
+    // Partisans live where they rose up; a treaty doesn't move them
+    if (unit.isInsurgent && !unit.atSea) continue;
 
     const cid = getCountryAtPoint(unit.pos);
     let stranded = false;
@@ -2995,6 +2999,14 @@ export function advanceContinuousMotion(state: GameState, dtHours: number): void
   withStableBorders(state, () => moveEverything(state, dtHours));
 }
 
+/** Partisans can be fought by countries at peace, but only by units this close to them. */
+const PARTISAN_REACH_KM = 160;
+
+function isNearAny(unit: UnitState, partisans: readonly UnitState[]): boolean {
+  const { lon, lat } = unit.pos;
+  return partisans.some(({ pos }) => fastTangentKm(lon, lat, pos.lon, pos.lat) <= PARTISAN_REACH_KM);
+}
+
 function moveEverything(state: GameState, dtHours: number): void {
   const dtScale = dtHours / 3;
 
@@ -3042,13 +3054,14 @@ function moveEverything(state: GameState, dtHours: number): void {
   }
 
   const neighborScratch: UnitState[] = [];
+  const partisans = allLiveUnits.filter((u) => u.isInsurgent && u.hp > 0);
 
   const findBlockingZoCFoe = (
     unit: UnitState,
     probePos: GeoPoint,
     domain: UnitState["type"],
   ): { foe: UnitState; distKm: number } | null => {
-    if (!warringNations.has(unit.nationId)) return null;
+    if (!warringNations.has(unit.nationId) && !isNearAny(unit, partisans)) return null;
 
     const isNaval = domain === "CARRIER_GROUP";
     querySpatialNeighbors(isNaval ? shipSpatial : landSpatial, probePos, neighborScratch);
@@ -3076,7 +3089,7 @@ function moveEverything(state: GameState, dtHours: number): void {
           continue;
         }
         const d = haversineKm(probePos, cand.pos);
-        if (d <= closestDist && canEngageAtPoint(state, unit.nationId, cand.nationId, probePos, cand.pos)) {
+        if (d <= closestDist && canUnitsFight(state, unit, cand, probePos)) {
           closestDist = d;
           closestFoe = cand;
         }
@@ -3088,7 +3101,7 @@ function moveEverything(state: GameState, dtHours: number): void {
         const d = haversineKm(probePos, cand.pos);
         if (
           d <= closestSupportDist &&
-          canEngageAtPoint(state, unit.nationId, cand.nationId, probePos, cand.pos)
+          canUnitsFight(state, unit, cand, probePos)
         ) {
           closestSupportDist = d;
           closestSupport = cand;
@@ -3138,7 +3151,8 @@ function moveEverything(state: GameState, dtHours: number): void {
           tgtUnit &&
           (areAtFullWar(state, unit.nationId, tgtUnit.nationId) ||
             (areHostileOrAtWar(state, unit.nationId, tgtUnit.nationId) &&
-              isInConflictZoneAoE(state, unit.nationId, tgtUnit.nationId, tgtUnit.pos)))
+              isInConflictZoneAoE(state, unit.nationId, tgtUnit.nationId, tgtUnit.pos)) ||
+            isPartisanFoe(state, unit.nationId, tgtUnit))
         ) {
           const stopDistKm = bp.domain === "NAVAL" ? 210 : Math.max(70, bp.combatRadiusKm * 0.9);
           const distToTarget = haversineKm(unit.pos, tgtUnit.pos);
@@ -4404,6 +4418,7 @@ export function* warfareTickPieces(
   const warringStrategicUnits: UnitState[] = [];
   const warringShipUnits: UnitState[] = [];
   const supportUnitsPool: UnitState[] = [];
+  const partisans = allUnits.filter((u) => u.isInsurgent && u.hp > 0);
 
   for (const u of allUnits) {
     u.engagedWithId = undefined;
@@ -4416,7 +4431,7 @@ export function* warfareTickPieces(
     ) {
       supportUnitsPool.push(u);
     }
-    if (!nationsAtWar.has(u.nationId)) continue;
+    if (!nationsAtWar.has(u.nationId) && !isNearAny(u, partisans)) continue;
     if (u.atSea) continue;
     const dom = UNIT_BLUEPRINTS[u.type].domain;
     if (dom === "GROUND") warringGroundUnits.push(u);
@@ -4439,7 +4454,7 @@ export function* warfareTickPieces(
       const uB = warringGroundUnits[j];
       const approxKm = fastTangentKm(uA.pos.lon, uA.pos.lat, uB.pos.lon, uB.pos.lat);
       if (approxKm > 155) continue;
-      if (!canEngageAtPoint(state, uA.nationId, uB.nationId, uA.pos, uB.pos)) continue;
+      if (!canUnitsFight(state, uA, uB)) continue;
 
       const distKm = haversineKm(uA.pos, uB.pos);
       if (distKm <= 135) {

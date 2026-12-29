@@ -3427,6 +3427,12 @@ function supplyUnits(state: GameState, supplyDt: number, scene: SupplyScene): vo
       continue;
     }
 
+    // Partisans of a fallen country have nobody to supply them. Its land now counts as the occupier's, who won't.
+    if (u.isInsurgent && !state.nations[u.nationId]?.alive) {
+      matches.push({ unit: u, encircled: true, hubKey: null, hubCapacity: 0, rawEfficiency: 0 });
+      continue;
+    }
+
     // Ground & Strategic surface units: determine reachable theater roots & amphibious beachhead support.
     const standingCountry = unitCountries.get(u.id) ?? findUnitCountryFast(u.id, u.pos, u.nationId, true);
     const reachableRoots: number[] = [];

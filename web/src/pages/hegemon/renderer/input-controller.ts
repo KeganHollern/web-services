@@ -7,6 +7,7 @@ import {
   canLaunchAttackFromHost,
   findNearestBorderDistributionSpline,
   isInConflictZoneAoE,
+  isPartisanFoe,
 } from "../engine/conflict";
 import { clamp, haversineKm, slerpGeo } from "../engine/geo";
 import {
@@ -746,10 +747,7 @@ export function attachMapInput(config: MapInputConfig): () => void {
       pickedUnit &&
         pickedUnit.nationId !== state.playerNationId &&
         (canEngageAtPoint(state, state.playerNationId, pickedUnit.nationId, pickedUnit.pos) ||
-          Boolean(
-            pickedUnit.isInsurgent &&
-              state.nations[state.playerNationId]?.occupations[pickedUnit.nationId],
-          )),
+          isPartisanFoe(state, state.playerNationId, pickedUnit)),
     );
 
     if (allAir) {
@@ -805,11 +803,7 @@ export function attachMapInput(config: MapInputConfig): () => void {
         (destCountry || pickedCity) &&
         !canLandUnitEnterPoint(state, state.playerNationId, targetGeo, destCountry)
       ) {
-        const isHostileInsurgent = Boolean(
-          pickedUnit?.isInsurgent &&
-            state.nations[state.playerNationId]?.occupations[pickedUnit.nationId],
-        );
-        if (!isHostileInsurgent) {
+        if (!pickedUnit || !isPartisanFoe(state, state.playerNationId, pickedUnit)) {
           const checkOwner =
             destCountry ??
             getEffectiveLandOwnerAtPoint(state, targetGeo, destCountry) ??
@@ -839,10 +833,9 @@ export function attachMapInput(config: MapInputConfig): () => void {
     }
 
     if (pickedUnit && pickedUnit.nationId !== state.playerNationId) {
-      const player = state.nations[state.playerNationId];
       const hostileUnit =
         canEngageAtPoint(state, state.playerNationId, pickedUnit.nationId, pickedUnit.pos) ||
-        Boolean(pickedUnit.isInsurgent && player?.occupations[pickedUnit.nationId]);
+        isPartisanFoe(state, state.playerNationId, pickedUnit);
       if (!hostileUnit) {
         const inHostilities = areInHostilities(state, state.playerNationId, pickedUnit.nationId);
         showMoveNotice(
