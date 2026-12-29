@@ -17,6 +17,7 @@ import {
   registerLandLookups,
 } from "./conflict";
 import { clamp, clampLat, haversineKm, normalizeLon, pointInMultiPolygon, slerpGeo } from "./geo";
+import { getGridLines } from "./grid-lines";
 import { LandReach } from "./land-reach";
 import { getStableStretch, StretchArrays, withStableBorders, type StableStretch } from "./stable-borders";
 import type { GameState, GeoPoint, NationId, SerializedOccupationGrid } from "./types";
@@ -877,17 +878,9 @@ export function getEffectiveLandOwnerAtPoint(
     pt.lat >= occ.minLat &&
     pt.lat <= occ.maxLat
   ) {
-    const fx = clamp(
-      (pt.lon - occ.minLon) / Math.max(1e-6, occ.maxLon - occ.minLon),
-      0,
-      0.999999,
-    );
-    const fy = clamp(
-      (pt.lat - occ.minLat) / Math.max(1e-6, occ.maxLat - occ.minLat),
-      0,
-      0.999999,
-    );
-    const idx = Math.floor(fy * occ.height) * occ.width + Math.floor(fx * occ.width);
+    const lines = getGridLines(occ);
+    const row = clamp(lines.rowAt(pt.lat), 0, occ.height - 1);
+    const idx = row * occ.width + clamp(lines.colAt(pt.lon), 0, occ.width - 1);
     const memory = getLandMemory(state);
     const holders = remember(memory?.holdersByCountry, baseCid, () =>
       describeGridHolders(state, occ, baseCid, memory !== null),

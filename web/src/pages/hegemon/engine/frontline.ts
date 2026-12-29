@@ -24,6 +24,7 @@ import {
   normalizeLon,
   pointInMultiPolygon,
 } from "./geo";
+import { type GridLines, type Range, getGridLines, isFinelyDivided, layGridLines } from "./grid-lines";
 import { getCountryAtPoint } from "./nav";
 import { ensureOccupationRecord, syncHeldSites } from "./occupation";
 import { withStableBorders } from "./stable-borders";
@@ -53,9 +54,7 @@ interface BorderContactEdge {
 
 interface GridStaticMeta {
   readonly key: string;
-  readonly dLon: number;
-  readonly dLat: number;
-  readonly cellSizeKm: number;
+  readonly lines: GridLines;
   /** For landMask === 0 cells touching >= 1 land cell: sovereign owner at cell center, or null for open water. */
   readonly borderOwner: readonly (NationId | null | undefined)[];
   /** True for landMask === 1 cells that touch at least one open-water (borderOwner === null) neighbor. */
@@ -65,6 +64,8 @@ interface GridStaticMeta {
 }
 
 const GRID_STATIC_CACHE = new Map<string, GridStaticMeta>();
+/** The same for grids of large countries, whose lines move with the fighting */
+const metaByFittedGrid = new WeakMap<SerializedOccupationGrid, GridStaticMeta>();
 const CITY_COASTAL_CACHE = new Map<CityId, boolean>();
 const UNIT_COUNTRY_CACHE = new Map<string, { lon: number; lat: number; countryId: NationId | null }>();
 
@@ -407,19 +408,26 @@ function registerFactionOnGrid(grid: SerializedOccupationGrid, factionId: Nation
 }
 
 function getGridStaticMeta(grid: SerializedOccupationGrid): GridStaticMeta {
+  if (grid.lonLines || grid.latLines) {
+    let meta = metaByFittedGrid.get(grid);
+    if (!meta) {
+      meta = buildGridStaticMeta(grid, "");
+      metaByFittedGrid.set(grid, meta);
+    }
+    return meta;
+  }
   const key = `${grid.countryId}:${grid.width}x${grid.height}:${grid.minLon.toFixed(3)},${grid.minLat.toFixed(3)},${grid.maxLon.toFixed(3)},${grid.maxLat.toFixed(3)}`;
   const existing = GRID_STATIC_CACHE.get(key);
   if (existing) return existing;
+  const meta = buildGridStaticMeta(grid, key);
+  GRID_STATIC_CACHE.set(key, meta);
+  return meta;
+}
 
-  const { width, height, minLon, maxLon, minLat, maxLat, landMask } = grid;
+function buildGridStaticMeta(grid: SerializedOccupationGrid, key: string): GridStaticMeta {
+  const { width, height, landMask } = grid;
   const total = width * height;
-  const dLon = (maxLon - minLon) / width;
-  const dLat = (maxLat - minLat) / height;
-  const midLat = 0.5 * (minLat + maxLat);
-  const cosMid = Math.max(0.2, Math.cos(midLat * DEG2RAD));
-  const cellKmX = dLon * cosMid * KM_PER_DEG_LAT;
-  const cellKmY = dLat * KM_PER_DEG_LAT;
-  const cellSizeKm = Math.sqrt(0.5 * (cellKmX * cellKmX + cellKmY * cellKmY));
+  const lines = getGridLines(grid);
 
   const borderOwner = new Array<NationId | null | undefined>(total).fill(undefined);
   const isCoastalLandCell = new Uint8Array(total);
@@ -440,9 +448,7 @@ function getGridStaticMeta(grid: SerializedOccupationGrid): GridStaticMeta {
       }
       if (!touchesLand) continue;
 
-      const lon = minLon + (x + 0.5) * dLon;
-      const lat = minLat + (y + 0.5) * dLat;
-      const owner = findCountryAtGeo({ lon, lat });
+      const owner = findCountryAtGeo({ lon: lines.lonOf(x), lat: lines.latOf(y) });
       borderOwner[idx] = owner === grid.countryId ? null : owner;
     }
   }
@@ -476,25 +482,21 @@ function getGridStaticMeta(grid: SerializedOccupationGrid): GridStaticMeta {
     }
   }
 
-  const meta: GridStaticMeta = {
-    key,
-    dLon,
-    dLat,
-    cellSizeKm,
-    borderOwner,
-    isCoastalLandCell,
-    landBorderContacts,
-  };
-  GRID_STATIC_CACHE.set(key, meta);
-  return meta;
+  return { key, lines, borderOwner, isCoastalLandCell, landBorderContacts };
 }
 
-function buildOccupationGridForBounds(
-  countryId: NationId,
-  geom: WorldCountryGeometry,
-  bounds: readonly [number, number, number, number],
-): SerializedOccupationGrid {
-  const [minLon, minLat, maxLon, maxLat] = bounds;
+/** Size of the cells around a place, in kilometres. */
+function getCellSizeKm(grid: SerializedOccupationGrid, lines: GridLines, pos: GeoPoint): number {
+  const lat = grid.latLines ? pos.lat : 0.5 * (grid.minLat + grid.maxLat);
+  const wideKm = lines.colWidth(lines.colAt(pos.lon)) * Math.max(0.2, Math.cos(lat * DEG2RAD)) * KM_PER_DEG_LAT;
+  const highKm = lines.rowHeight(lines.rowAt(pos.lat)) * KM_PER_DEG_LAT;
+  return Math.sqrt(0.5 * (wideKm * wideKm + highKm * highKm));
+}
+
+type Bounds = readonly [minLon: number, minLat: number, maxLon: number, maxLat: number];
+
+/** Number of columns and rows of a grid whose cells are all the same size, and the size of those cells. */
+function measureEvenGrid([minLon, minLat, maxLon, maxLat]: Bounds): { width: number; height: number; cellKm: number } {
   const midLat = 0.5 * (minLat + maxLat);
   const cosMid = Math.max(0.25, Math.cos(midLat * DEG2RAD));
   const spanLonKm = Math.max(10, (maxLon - minLon) * cosMid * KM_PER_DEG_LAT);
@@ -509,18 +511,45 @@ function buildOccupationGridForBounds(
     height = clamp(Math.round(spanLatKm / 20), 24, 64);
     width = clamp(Math.round(height * (spanLonKm / spanLatKm)), 24, 64);
   }
+  return { width, height, cellKm: Math.max(spanLonKm / width, spanLatKm / height) };
+}
+
+function buildOccupationGridForBounds(
+  countryId: NationId,
+  geom: WorldCountryGeometry,
+  bounds: Bounds,
+  fitted?: { lonLines: number[]; latLines: number[] },
+): SerializedOccupationGrid {
+  const [minLon, minLat, maxLon, maxLat] = bounds;
+  const even = measureEvenGrid(bounds);
+  const width = fitted ? fitted.lonLines.length - 1 : even.width;
+  const height = fitted ? fitted.latLines.length - 1 : even.height;
 
   const total = width * height;
   const landMask = new Array<number>(total).fill(0);
   const coreWeights = new Array<number>(total).fill(0);
-  const dLon = (maxLon - minLon) / width;
-  const dLat = (maxLat - minLat) / height;
+  const grid: SerializedOccupationGrid = {
+    countryId,
+    width,
+    height,
+    minLon,
+    maxLon,
+    minLat,
+    maxLat,
+    ...fitted,
+    landMask,
+    factions: [countryId],
+    weights: { [countryId]: coreWeights },
+    cachedContours: [],
+    dirty: false,
+  };
+  const lines = getGridLines(grid);
 
   let landCount = 0;
   for (let y = 0; y < height; y++) {
-    const lat = minLat + (y + 0.5) * dLat;
+    const lat = lines.latOf(y);
     for (let x = 0; x < width; x++) {
-      const lon = minLon + (x + 0.5) * dLon;
+      const lon = lines.lonOf(x);
       // Fast O(1) nav-grid interior check (94% of cells) with exact polygon fallback
       const hitOwner = getCountryAtPoint({ lon, lat });
       if (hitOwner === countryId || (hitOwner === null && isPointInCountry(lon, lat, geom))) {
@@ -534,27 +563,119 @@ function buildOccupationGridForBounds(
 
   // Fallback for micro-islands narrower than cell spacing: anchor at labelPos.
   if (landCount === 0) {
-    const lx = clamp(Math.floor((geom.labelPos[0] - minLon) / dLon), 0, width - 1);
-    const ly = clamp(Math.floor((geom.labelPos[1] - minLat) / dLat), 0, height - 1);
+    const lx = clamp(lines.colAt(geom.labelPos[0]), 0, width - 1);
+    const ly = clamp(lines.rowAt(geom.labelPos[1]), 0, height - 1);
     const idx = ly * width + lx;
     landMask[idx] = 1;
     coreWeights[idx] = 1.0;
   }
 
-  return {
-    countryId,
-    width,
-    height,
-    minLon,
-    maxLon,
-    minLat,
-    maxLat,
-    landMask,
-    factions: [countryId],
-    weights: { [countryId]: coreWeights },
-    cachedContours: [],
-    dirty: false,
+  return grid;
+}
+
+/** Hands everything held on one grid of a country over to another grid of it. */
+function copyHoldings(from: SerializedOccupationGrid, to: SerializedOccupationGrid): void {
+  for (const id of from.factions) registerFactionOnGrid(to, id);
+  const ownerId = from.factions.includes(from.countryId) ? from.countryId : from.factions[0];
+  const fromLines = getGridLines(from);
+  const toLines = getGridLines(to);
+  for (let y = 0; y < to.height; y++) {
+    const oldY = fromLines.rowAt(toLines.latOf(y));
+    for (let x = 0; x < to.width; x++) {
+      const idx = y * to.width + x;
+      if (to.landMask[idx] !== 1) continue;
+      const oldIdx = findNearestLandCell(from, fromLines.colAt(toLines.lonOf(x)), oldY);
+      for (const id of to.factions) {
+        to.weights[id][idx] = oldIdx === null ? (id === ownerId ? 1 : 0) : (from.weights[id]?.[oldIdx] ?? 0);
+      }
+    }
+  }
+}
+
+/** The cell itself, or a land cell beside it when its middle lies in the sea. */
+function findNearestLandCell({ width, height, landMask }: SerializedOccupationGrid, x: number, y: number): number | null {
+  if (x < 0 || x >= width || y < 0 || y >= height) return null;
+  if (landMask[y * width + x] === 1) return y * width + x;
+  for (const [dx, dy] of [[0, -1], [-1, 0], [1, 0], [0, 1], [-1, -1], [1, -1], [-1, 1], [1, 1]]) {
+    const nx = x + dx;
+    const ny = y + dy;
+    if (nx >= 0 && nx < width && ny >= 0 && ny < height && landMask[ny * width + nx] === 1) return ny * width + nx;
+  }
+  return null;
+}
+
+/** Cells larger than this cannot follow a front, so the grid gets smaller ones where the fighting is. */
+const COARSE_CELL_KM = 26;
+const FINE_CELL_KM = 20;
+const MAX_FITTED_CELLS = 6500;
+/** Small cells have to reach this far around every enemy unit. */
+const FITTED_REACH_KM = 130;
+/** They are laid out further than that, so a moving front does not need new ones all the time. */
+const FITTED_SPARE_KM = 300;
+
+/**
+ * Gives a large country small cells where enemies stand or hold land, and large ones elsewhere. Returns the grid it was
+ * given when that still fits.
+ */
+function fitGridToFighting(
+  state: GameState,
+  grid: SerializedOccupationGrid,
+  placements: readonly GroundUnitPlacement[],
+  cities: readonly CityState[],
+): SerializedOccupationGrid {
+  const geom = COUNTRY_GEOM_BY_ID[grid.countryId];
+  const bounds: Bounds = [grid.minLon, grid.minLat, grid.maxLon, grid.maxLat];
+  const even = measureEvenGrid(bounds);
+  if (!geom || even.cellKm <= COARSE_CELL_KM) return grid;
+
+  const ownerId = getBaseTerritorySovereign(state, grid.countryId);
+  const lonRanges: Range[] = [];
+  const latRanges: Range[] = [];
+  const include = (pos: GeoPoint, km: number) => {
+    const lon = normalizeLon(pos.lon);
+    const dLat = km / KM_PER_DEG_LAT;
+    const dLon = dLat / Math.max(0.2, Math.cos(pos.lat * DEG2RAD));
+    lonRanges.push([lon - dLon, lon + dLon]);
+    latRanges.push([pos.lat - dLat, pos.lat + dLat]);
   };
+  const enemies = placements.filter(
+    ({ unit, creditFactionId }) => unit.isInsurgent || areNationsAtWar(state, creditFactionId, ownerId),
+  );
+  for (const { unit } of enemies) include(unit.pos, FITTED_REACH_KM);
+  const stillFits = enemies.every(
+    (_, i) => isFinelyDivided(grid.lonLines, ...lonRanges[i]) && isFinelyDivided(grid.latLines, ...latRanges[i]),
+  );
+  if (stillFits) return grid;
+
+  lonRanges.length = 0;
+  latRanges.length = 0;
+  for (const { unit } of enemies) include(unit.pos, FITTED_SPARE_KM);
+  for (const city of cities) if (city.controllerId !== ownerId) include(city.pos, FITTED_REACH_KM);
+  const lines = getGridLines(grid);
+  const { width, height, landMask, weights } = grid;
+  const others = grid.factions.filter((id) => id !== ownerId && id !== grid.countryId).map((id) => weights[id]);
+  for (let idx = 0; idx < width * height; idx++) {
+    if (landMask[idx] !== 1 || !others.some((held) => held[idx] > 0.02)) continue;
+    const x = idx % width;
+    include({ lon: lines.lonOf(x), lat: lines.latOf((idx - x) / width) }, FITTED_REACH_KM);
+  }
+
+  const midLat = latRanges.reduce((sum, [from, to]) => sum + from + to, 0) / (2 * latRanges.length);
+  const kmPerDegLon = KM_PER_DEG_LAT * Math.max(0.25, Math.cos(midLat * DEG2RAD));
+  const coarseLon = (1.5 * (grid.maxLon - grid.minLon)) / even.width;
+  const coarseLat = (1.5 * (grid.maxLat - grid.minLat)) / even.height;
+  for (let cellKm = FINE_CELL_KM; cellKm < even.cellKm; cellKm *= 1.1) {
+    const lonLines = layGridLines(grid.minLon, grid.maxLon, lonRanges, cellKm / kmPerDegLon, coarseLon);
+    const latLines = layGridLines(grid.minLat, grid.maxLat, latRanges, cellKm / KM_PER_DEG_LAT, coarseLat);
+    if ((lonLines.length - 1) * (latLines.length - 1) > MAX_FITTED_CELLS) continue;
+    const fitted = buildOccupationGridForBounds(grid.countryId, geom, bounds, { lonLines, latLines });
+    copyHoldings(grid, fitted);
+    fitted.factions = [...grid.factions];
+    fitted.cachedContours = grid.cachedContours;
+    fitted.dirty = true;
+    return fitted;
+  }
+  return grid;
 }
 
 /**
@@ -602,33 +723,22 @@ export function ensureOccupationGrid(
       Math.max(existing.maxLon, desiredBounds[2]),
       Math.max(existing.maxLat, desiredBounds[3]),
     ];
-    const expanded = buildOccupationGridForBounds(countryId, geom, mergedBounds);
-    for (let fIdx = 0; fIdx < existing.factions.length; fIdx++) {
-      registerFactionOnGrid(expanded, existing.factions[fIdx]);
-    }
-    const oldDLon = (existing.maxLon - existing.minLon) / existing.width;
-    const oldDLat = (existing.maxLat - existing.minLat) / existing.height;
-    const newDLon = (expanded.maxLon - expanded.minLon) / expanded.width;
-    const newDLat = (expanded.maxLat - expanded.minLat) / expanded.height;
-
-    for (let y = 0; y < expanded.height; y++) {
-      const lat = expanded.minLat + (y + 0.5) * newDLat;
-      const oy = Math.floor((lat - existing.minLat) / oldDLat);
-      if (oy < 0 || oy >= existing.height) continue;
-      for (let x = 0; x < expanded.width; x++) {
-        const idx = y * expanded.width + x;
-        if (expanded.landMask[idx] !== 1) continue;
-        const lon = expanded.minLon + (x + 0.5) * newDLon;
-        const ox = Math.floor((lon - existing.minLon) / oldDLon);
-        if (ox < 0 || ox >= existing.width) continue;
-        const oIdx = oy * existing.width + ox;
-        if (existing.landMask[oIdx] !== 1) continue;
-        for (let fIdx = 0; fIdx < expanded.factions.length; fIdx++) {
-          const f = expanded.factions[fIdx];
-          expanded.weights[f][idx] = existing.weights[f]?.[oIdx] ?? 0;
-        }
-      }
-    }
+    const reachTo = (lines: readonly number[] | undefined, min: number, max: number, step: number) =>
+      lines && [
+        ...layGridLines(min, lines[0], [], step, step).slice(0, -1),
+        ...lines,
+        ...layGridLines(lines[lines.length - 1], max, [], step, step).slice(1),
+      ];
+    const even = measureEvenGrid(mergedBounds);
+    const lonLines = reachTo(existing.lonLines, mergedBounds[0], mergedBounds[2], (mergedBounds[2] - mergedBounds[0]) / even.width);
+    const latLines = reachTo(existing.latLines, mergedBounds[1], mergedBounds[3], (mergedBounds[3] - mergedBounds[1]) / even.height);
+    const expanded = buildOccupationGridForBounds(
+      countryId,
+      geom,
+      mergedBounds,
+      lonLines && latLines && { lonLines, latLines },
+    );
+    copyHoldings(existing, expanded);
     expanded.dirty = true;
     state.occupationGrids[countryId] = expanded;
     return expanded;
@@ -663,17 +773,16 @@ export function paintRegionForFaction(
   if (w <= 0) return;
 
   const targetWeights = registerFactionOnGrid(grid, factionId);
-  const { width, height, minLon, maxLon, minLat, maxLat, landMask, factions } = grid;
-  const dLon = (maxLon - minLon) / width;
-  const dLat = (maxLat - minLat) / height;
+  const { width, height, landMask, factions } = grid;
+  const lines = getGridLines(grid);
 
   let changed = false;
   for (let y = 0; y < height; y++) {
-    const lat = minLat + (y + 0.5) * dLat;
+    const lat = lines.latOf(y);
     for (let x = 0; x < width; x++) {
       const idx = y * width + x;
       if (landMask[idx] !== 1) continue;
-      const lon = minLon + (x + 0.5) * dLon;
+      const lon = lines.lonOf(x);
       if (!predicate(lon, lat)) continue;
 
       if (w >= 0.9999) {
@@ -845,8 +954,7 @@ function runMarchingSquares(
   const VW = W + 2;
   const VH = H + 2;
   const V_OFFSET = VW * VH;
-  const dLon = (grid.maxLon - grid.minLon) / W;
-  const dLat = (grid.maxLat - grid.minLat) / H;
+  const lines = getGridLines(grid);
 
   const segments: DirectedEdgeSegment[] = [];
   const segByStartEdge = new Map<number, DirectedEdgeSegment>();
@@ -876,8 +984,8 @@ function runMarchingSquares(
   for (let vy = 0; vy < VH - 1; vy++) {
     const row0 = vy * VW;
     const row1 = (vy + 1) * VW;
-    const lat0 = clampLat(grid.minLat + (vy - 0.5) * dLat);
-    const lat1 = clampLat(grid.minLat + (vy + 0.5) * dLat);
+    const lat0 = clampLat(lines.latOf(vy - 1));
+    const lat1 = clampLat(lines.latOf(vy));
 
     for (let vx = 0; vx < VW - 1; vx++) {
       const v0 = vPhi[row0 + vx];
@@ -888,8 +996,8 @@ function runMarchingSquares(
       const mask = (v0 > 0 ? 1 : 0) | (v1 > 0 ? 2 : 0) | (v2 > 0 ? 4 : 0) | (v3 > 0 ? 8 : 0);
       if (mask === 0 || mask === 15) continue;
 
-      const lon0 = clamp(grid.minLon + (vx - 0.5) * dLon, -180, 180);
-      const lon1 = clamp(grid.minLon + (vx + 0.5) * dLon, -180, 180);
+      const lon0 = clamp(lines.lonOf(vx - 1), -180, 180);
+      const lon1 = clamp(lines.lonOf(vx), -180, 180);
 
       const l0 = vLand[row0 + vx] === 1;
       const l1 = vLand[row0 + vx + 1] === 1;
@@ -1256,7 +1364,7 @@ function isBorderHelpfulToFaction(
   atWarSet?: ReadonlySet<NationId>,
 ): boolean {
   if (comp.touchesBorderNations.size === 0) return false;
-  const { width, minLon, minLat } = grid;
+  const { width } = grid;
 
   let hasGriddedBorder = false;
   for (const borderNation of comp.touchesBorderNations) {
@@ -1278,12 +1386,9 @@ function isBorderHelpfulToFaction(
 
     const nx = bIdx % width;
     const ny = (bIdx - nx) / width;
-    const bLon = minLon + (nx + 0.5) * meta.dLon;
-    const bLat = minLat + (ny + 0.5) * meta.dLat;
-    const nDLon = (neighborGrid.maxLon - neighborGrid.minLon) / neighborGrid.width;
-    const nDLat = (neighborGrid.maxLat - neighborGrid.minLat) / neighborGrid.height;
-    const gx = Math.floor((bLon - neighborGrid.minLon) / nDLon);
-    const gy = Math.floor((bLat - neighborGrid.minLat) / nDLat);
+    const neighborLines = getGridLines(neighborGrid);
+    const gx = neighborLines.colAt(meta.lines.lonOf(nx));
+    const gy = neighborLines.rowAt(meta.lines.latOf(ny));
     if (gx >= 0 && gx < neighborGrid.width && gy >= 0 && gy < neighborGrid.height) {
       const gIdx = gy * neighborGrid.width + gx;
       if (neighborGrid.landMask[gIdx] === 1) {
@@ -1331,8 +1436,8 @@ function isGridComponentSuppliedOrAnchored(
   for (let i = 0; i < citiesInCountry.length; i++) {
     const city = citiesInCountry[i];
     if (!areFriendlyForSupply(state, factionId, city.controllerId, atWarSet)) continue;
-    const cx = clamp(Math.floor((city.pos.lon - grid.minLon) / meta.dLon), 0, grid.width - 1);
-    const cy = clamp(Math.floor((city.pos.lat - grid.minLat) / meta.dLat), 0, grid.height - 1);
+    const cx = clamp(meta.lines.colAt(city.pos.lon), 0, grid.width - 1);
+    const cy = clamp(meta.lines.rowAt(city.pos.lat), 0, grid.height - 1);
     const cIdx = cy * grid.width + cx;
     if (decomp.cellCompId[cIdx] === comp.id) {
       if ((city.isCapital && city.countryId === city.controllerId) || !city.encircled) {
@@ -1351,9 +1456,7 @@ function isGridComponentSuppliedOrAnchored(
         if (meta.isCoastalLandCell[idx] !== 1) continue;
         const x = idx % grid.width;
         const y = (idx - x) / grid.width;
-        const lon = grid.minLon + (x + 0.5) * meta.dLon;
-        const lat = grid.minLat + (y + 0.5) * meta.dLat;
-        if (haversineKm(carrier.pos, { lon, lat }) < 450) {
+        if (haversineKm(carrier.pos, { lon: meta.lines.lonOf(x), lat: meta.lines.latOf(y) }) < 450) {
           return true;
         }
       }
@@ -1520,7 +1623,19 @@ export function extractSmoothContours(
   if (decomp && compSupplied) spreadSupplyBetweenAllies(grid, decomp, sideOf, compSupplied);
 
   const cellsHeld = new Map<NationId, number>();
-  for (const holder of cellControllers) cellsHeld.set(holder, (cellsHeld.get(holder) ?? 0) + 1);
+  const areaHeld = new Map<NationId, CellArea>();
+  cellControllers.forEach((holder, idx) => {
+    cellsHeld.set(holder, (cellsHeld.get(holder) ?? 0) + 1);
+    const x = idx % grid.width;
+    const y = (idx - x) / grid.width;
+    const area = areaHeld.get(holder);
+    if (!area) areaHeld.set(holder, { x0: x, x1: x, y0: y, y1: y });
+    else {
+      area.x0 = Math.min(area.x0, x);
+      area.x1 = Math.max(area.x1, x);
+      area.y1 = y;
+    }
+  });
 
   const nearbyUnits = listUnitsNearGrid(state, grid);
   const snapshots: OccupationContourSnapshot[] = [];
@@ -1540,7 +1655,7 @@ export function extractSmoothContours(
       lead[idx] = keepOffZero(ownWeights[idx] - strongestRival);
     }
 
-    const whole = traceField(grid, lead, true);
+    const whole = traceField(grid, (idx) => lead[idx], true);
     const isAlliance = holders.length > 1;
     const fronts = splitFrontByHolder(state, grid, cellControllers, new Set(holders), whole.frontlines);
     const sideLeadId = holders.reduce((best, id) => (cellsHeld.get(id)! > cellsHeld.get(best)! ? id : best));
@@ -1548,8 +1663,8 @@ export function extractSmoothContours(
     for (const occupierId of holders) {
       let polygons = whole.polygons;
       if (isAlliance) {
-        const share = lead.map((value, idx) => (value > 0 && cellControllers[idx] !== occupierId ? -value : value));
-        polygons = traceField(grid, share, false).polygons;
+        const share = (idx: number) => (lead[idx] > 0 && cellControllers[idx] !== occupierId ? -lead[idx] : lead[idx]);
+        polygons = traceField(grid, share, false, areaHeld.get(occupierId)).polygons;
       }
 
       let pockets: GeoPoint[][];
@@ -1621,13 +1736,14 @@ function spreadSupplyBetweenAllies(
   }
 }
 
-function sumWeightsBySide(grid: SerializedOccupationGrid, sides: readonly number[]): Map<number, readonly number[]> {
-  const sums = new Map<number, readonly number[]>();
+function sumWeightsBySide(grid: SerializedOccupationGrid, sides: readonly number[]): Map<number, Float64Array> {
+  const sums = new Map<number, Float64Array>();
   grid.factions.forEach((id, f) => {
     const own = grid.weights[id];
     if (!own) return;
     const sum = sums.get(sides[f]);
-    sums.set(sides[f], sum ? sum.map((weight, idx) => weight + own[idx]) : own);
+    if (!sum) sums.set(sides[f], Float64Array.from(own));
+    else for (let idx = 0; idx < sum.length; idx++) sum[idx] += own[idx];
   });
   return sums;
 }
@@ -1637,30 +1753,44 @@ function keepOffZero(value: number): number {
   return value >= 0 ? 1e-6 : -1e-6;
 }
 
-/** Outlines the land where `field` (one value per grid cell) is positive. */
+/** A block of grid cells, with both ends included. */
+interface CellArea {
+  x0: number;
+  x1: number;
+  y0: number;
+  y1: number;
+}
+
+/** Outlines the land where `fieldAt` is positive for a cell. All of that land has to lie in `area`, if one is given. */
 function traceField(
   grid: SerializedOccupationGrid,
-  field: Float64Array,
+  fieldAt: (idx: number) => number,
   withFrontlines: boolean,
+  area?: CellArea,
 ): { polygons: GeoPoint[][]; frontlines: GeoPoint[][] } {
   const { width: W, height: H, landMask } = grid;
   const VW = W + 2;
+  // The cells around the area decide where its outline runs, and those in turn look at their own neighbours
+  const x0 = Math.max(0, (area?.x0 ?? 0) - 2);
+  const x1 = Math.min(W - 1, (area?.x1 ?? W) + 2);
+  const y0 = Math.max(0, (area?.y0 ?? 0) - 2);
+  const y1 = Math.min(H - 1, (area?.y1 ?? H) + 2);
   const vPhi = new Float64Array(VW * (H + 2)).fill(-1.0);
   const vLand = new Uint8Array(VW * (H + 2));
 
-  for (let y = 0; y < H; y++) {
-    for (let x = 0; x < W; x++) {
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
       const idx = y * W + x;
       if (landMask[idx] !== 1) continue;
-      vPhi[(y + 1) * VW + (x + 1)] = field[idx];
+      vPhi[(y + 1) * VW + (x + 1)] = fieldAt(idx);
       vLand[(y + 1) * VW + (x + 1)] = 1;
     }
   }
 
   // 1-cell ghost extension into non-land halo so closed polygons extend slightly past
   // GeoJSON borders for gap-free renderer clipping while outer virtual rim (-1) closes all rings.
-  for (let y = 0; y < H; y++) {
-    for (let x = 0; x < W; x++) {
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
       const idx = y * W + x;
       if (landMask[idx] === 1) continue;
 
@@ -1699,13 +1829,12 @@ function splitFrontByHolder(
   }
 
   const { width, height, landMask } = grid;
-  const dLon = (grid.maxLon - grid.minLon) / width;
-  const dLat = (grid.maxLat - grid.minLat) / height;
+  const gridLines = getGridLines(grid);
   const facesEnemy = new Map<string, boolean>();
   /** Whose land is on the near side of this spot on the line, if an enemy is on the far side. */
   const findHolder = (lon: number, lat: number): NationId | null => {
-    const gx = (lon - grid.minLon) / dLon - 0.5;
-    const gy = (lat - grid.minLat) / dLat - 0.5;
+    const gx = gridLines.colPos(lon) - 0.5;
+    const gy = gridLines.rowPos(lat) - 0.5;
     let near: NationId | null = null;
     let far: NationId | null = null;
     let nearDist = Infinity;
@@ -1806,11 +1935,17 @@ function poolAlliedHolds(
     for (let idx = 0; idx < total; idx++) {
       if (landMask[idx] !== 1) continue;
       let sum = 0;
-      for (const hold of holds) sum += hold[idx];
+      let holdersHere = 0;
+      for (const hold of holds) {
+        if (hold[idx] === 0) continue;
+        sum += hold[idx];
+        holdersHere++;
+      }
       if (sum <= 0) continue;
 
       let holder = allies.indexOf(cityHolders.get(idx) ?? -1);
       if (holder < 0) holder = allies.indexOf(priorCellCtrl[idx]);
+      if (holdersHere === 1 && holder >= 0 && holds[holder][idx] > 0) continue;
       if (holder < 0) {
         const pushes = allies.map((f) => injections[f * total + idx]);
         if (pushes.some((push) => push > 0)) {
@@ -1957,8 +2092,8 @@ function buildSupplyTheaterGraph(
         const compA = decomp.components[coreCoastalComps[i]];
         const idxA = compA.cells[0];
         const posA: GeoPoint = {
-          lon: grid.minLon + ((idxA % grid.width) + 0.5) * meta.dLon,
-          lat: grid.minLat + (Math.floor(idxA / grid.width) + 0.5) * meta.dLat,
+          lon: meta.lines.lonOf(idxA % grid.width),
+          lat: meta.lines.latOf(Math.floor(idxA / grid.width)),
         };
         let blockadedA = false;
         for (let s = 0; s < carriers.length; s++) {
@@ -1981,8 +2116,8 @@ function buildSupplyTheaterGraph(
           const compB = decomp.components[coreCoastalComps[j]];
           const idxB = compB.cells[0];
           const posB: GeoPoint = {
-            lon: grid.minLon + ((idxB % grid.width) + 0.5) * meta.dLon,
-            lat: grid.minLat + (Math.floor(idxB / grid.width) + 0.5) * meta.dLat,
+            lon: meta.lines.lonOf(idxB % grid.width),
+            lat: meta.lines.latOf(Math.floor(idxB / grid.width)),
           };
           if (haversineKm(posA, posB) < 950) {
             const nodeA = gridCompNodeId.get(`${cid}:${compA.id}`);
@@ -2022,10 +2157,8 @@ function buildSupplyTheaterGraph(
 
           const nx = bIdx % grid.width;
           const ny = (bIdx - nx) / grid.width;
-          const bLon = grid.minLon + (nx + 0.5) * meta.dLon;
-          const bLat = grid.minLat + (ny + 0.5) * meta.dLat;
-          const gx = clamp(Math.floor((bLon - nGrid.minLon) / nMeta.dLon), 0, nGrid.width - 1);
-          const gy = clamp(Math.floor((bLat - nGrid.minLat) / nMeta.dLat), 0, nGrid.height - 1);
+          const gx = clamp(nMeta.lines.colAt(meta.lines.lonOf(nx)), 0, nGrid.width - 1);
+          const gy = clamp(nMeta.lines.rowAt(meta.lines.latOf(ny)), 0, nGrid.height - 1);
           const gComp = nDecomp.cellCompId[gy * nGrid.width + gx];
           if (gComp >= 0) {
             const nFaction = nDecomp.components[gComp].factionId;
@@ -2090,8 +2223,8 @@ function getCityTheaterNode(
   const meta = gridMetas.get(city.countryId);
   if (!grid || !decomp || !meta) return -1;
 
-  const cx = clamp(Math.floor((city.pos.lon - grid.minLon) / meta.dLon), 0, grid.width - 1);
-  const cy = clamp(Math.floor((city.pos.lat - grid.minLat) / meta.dLat), 0, grid.height - 1);
+  const cx = clamp(meta.lines.colAt(city.pos.lon), 0, grid.width - 1);
+  const cy = clamp(meta.lines.rowAt(city.pos.lat), 0, grid.height - 1);
   const cIdx = cy * grid.width + cx;
 
   if (
@@ -2134,6 +2267,8 @@ function doesRootReachFriendlyHomelandCapital(
 }
 
 /** A unit's wide influence shapes the front; this much stronger pull keeps the ground it stands on in its hands. */
+/** A cell is left alone when it is held almost as firmly as the cells around it. */
+const MIN_GAP = 1e-4;
 const CORE_HOLD_KM = 70;
 const CORE_HOLD_WEIGHT = 4;
 const INV_CORE_HOLD_R2 = 1 / (CORE_HOLD_KM * CORE_HOLD_KM);
@@ -2325,10 +2460,11 @@ export function* frontlineAndSupplyPieces(
 
   for (let g = 0; dt > 0 && g < gridIds.length; g++) {
     const cid = gridIds[g];
-    const grid = state.occupationGrids[cid];
-    if (!grid) continue;
+    if (!state.occupationGrids[cid]) continue;
 
     const placements = placementsByCountry.get(cid) ?? [];
+    const grid = fitGridToFighting(state, state.occupationGrids[cid], placements, citiesByCountry.get(cid) ?? []);
+    state.occupationGrids[cid] = grid;
     for (let p = 0; p < placements.length; p++) {
       registerFactionOnGrid(grid, placements[p].creditFactionId);
     }
@@ -2345,7 +2481,8 @@ export function* frontlineAndSupplyPieces(
     }
 
     const meta = getGridStaticMeta(grid);
-    const { width, height, minLon, minLat, landMask } = grid;
+    const { lines } = meta;
+    const { width, height, landMask } = grid;
     const total = width * height;
     const factionIndex = new Map<NationId, number>();
     for (let f = 0; f < numFactions; f++) {
@@ -2382,12 +2519,13 @@ export function* frontlineAndSupplyPieces(
         }
       }
     }
+    const weightsOf = factions.map((fid) => grid.weights[fid]);
     for (let idx = 0; idx < total; idx++) {
       if (landMask[idx] !== 1) continue;
       let bestF = 0;
       let bestW = -1;
       for (let f = 0; f < numFactions; f++) {
-        const w = grid.weights[factions[f]][idx] ?? 0;
+        const w = weightsOf[f][idx] ?? 0;
         if (w > bestW) {
           bestW = w;
           bestF = f;
@@ -2412,17 +2550,17 @@ export function* frontlineAndSupplyPieces(
       const dLatDeg = sealR / KM_PER_DEG_LAT;
       const dLonDeg = sealR / kmPerDegLon;
 
-      const x0 = clamp(Math.floor((uLon - dLonDeg - minLon) / meta.dLon), 0, width - 1);
-      const x1 = clamp(Math.ceil((uLon + dLonDeg - minLon) / meta.dLon), 0, width - 1);
-      const y0 = clamp(Math.floor((uLat - dLatDeg - minLat) / meta.dLat), 0, height - 1);
-      const y1 = clamp(Math.ceil((uLat + dLatDeg - minLat) / meta.dLat), 0, height - 1);
+      const x0 = clamp(lines.colAt(uLon - dLonDeg), 0, width - 1);
+      const x1 = clamp(lines.colAt(uLon + dLonDeg), 0, width - 1);
+      const y0 = clamp(lines.rowAt(uLat - dLatDeg), 0, height - 1);
+      const y1 = clamp(lines.rowAt(uLat + dLatDeg), 0, height - 1);
 
       const rSq = R * R;
       const sealRSq = sealR * sealR;
       const invR2 = 1.0 / rSq;
 
       for (let y = y0; y <= y1; y++) {
-        const cellLat = minLat + (y + 0.5) * meta.dLat;
+        const cellLat = lines.latOf(y);
         const dyKm = (cellLat - uLat) * KM_PER_DEG_LAT;
         const dySq = dyKm * dyKm;
         const rowOff = y * width;
@@ -2435,7 +2573,7 @@ export function* frontlineAndSupplyPieces(
           if (cellOwnerF >= 0 && factionAtWarMatrix[creditF * numFactions + cellOwnerF] === 0) {
             continue;
           }
-          const cellLon = minLon + (x + 0.5) * meta.dLon;
+          const cellLon = lines.lonOf(x);
           const dxKm = (cellLon - uLon) * kmPerDegLon;
           const distSq = dxKm * dxKm + dySq;
           if (distSq < sealRSq) {
@@ -2479,9 +2617,6 @@ export function* frontlineAndSupplyPieces(
 
     // 2. Controlled cities inject a local 45 km urban hold anchor for city.controllerId.
     const urbanRadiusKm = 45;
-    const effectiveUrbanKm = Math.max(urbanRadiusKm, 0.72 * meta.cellSizeKm);
-    const urbanRSq = effectiveUrbanKm * effectiveUrbanKm;
-    const invUrbanR2 = 1.0 / urbanRSq;
 
     for (let c = 0; c < countryCities.length; c++) {
       const city = countryCities[c];
@@ -2490,6 +2625,9 @@ export function* frontlineAndSupplyPieces(
 
       const cLon = normalizeLon(city.pos.lon);
       const cLat = city.pos.lat;
+      const effectiveUrbanKm = Math.max(urbanRadiusKm, 0.72 * getCellSizeKm(grid, lines, { lon: cLon, lat: cLat }));
+      const urbanRSq = effectiveUrbanKm * effectiveUrbanKm;
+      const invUrbanR2 = 1.0 / urbanRSq;
       const anchorPower =
         (city.isCapital ? 2.2 : 1.45) *
         clamp(city.nodeHealth, 0.1, 1.0) *
@@ -2500,13 +2638,13 @@ export function* frontlineAndSupplyPieces(
       const dLatDeg = effectiveUrbanKm / KM_PER_DEG_LAT;
       const dLonDeg = effectiveUrbanKm / kmPerDegLon;
 
-      const x0 = clamp(Math.floor((cLon - dLonDeg - minLon) / meta.dLon), 0, width - 1);
-      const x1 = clamp(Math.ceil((cLon + dLonDeg - minLon) / meta.dLon), 0, width - 1);
-      const y0 = clamp(Math.floor((cLat - dLatDeg - minLat) / meta.dLat), 0, height - 1);
-      const y1 = clamp(Math.ceil((cLat + dLatDeg - minLat) / meta.dLat), 0, height - 1);
+      const x0 = clamp(lines.colAt(cLon - dLonDeg), 0, width - 1);
+      const x1 = clamp(lines.colAt(cLon + dLonDeg), 0, width - 1);
+      const y0 = clamp(lines.rowAt(cLat - dLatDeg), 0, height - 1);
+      const y1 = clamp(lines.rowAt(cLat + dLatDeg), 0, height - 1);
 
       for (let y = y0; y <= y1; y++) {
-        const dyKm = (minLat + (y + 0.5) * meta.dLat - cLat) * KM_PER_DEG_LAT;
+        const dyKm = (lines.latOf(y) - cLat) * KM_PER_DEG_LAT;
         const dySq = dyKm * dyKm;
         const rowOff = y * width;
         for (let x = x0; x <= x1; x++) {
@@ -2517,7 +2655,7 @@ export function* frontlineAndSupplyPieces(
           if (cellOwnerF >= 0 && factionAtWarMatrix[creditF * numFactions + cellOwnerF] === 0) {
             continue;
           }
-          const dxKm = (minLon + (x + 0.5) * meta.dLon - cLon) * kmPerDegLon;
+          const dxKm = (lines.lonOf(x) - cLon) * kmPerDegLon;
           const distSq = dxKm * dxKm + dySq;
           if (distSq < urbanRSq) {
             const q = 1.0 - distSq * invUrbanR2;
@@ -2569,8 +2707,8 @@ export function* frontlineAndSupplyPieces(
         const cityHolders = new Map<number, number>();
         for (const city of countryCities) {
           const f = factionIndex.get(city.controllerId);
-          const x = Math.floor((normalizeLon(city.pos.lon) - minLon) / meta.dLon);
-          const y = Math.floor((city.pos.lat - minLat) / meta.dLat);
+          const x = lines.colAt(normalizeLon(city.pos.lon));
+          const y = lines.rowAt(city.pos.lat);
           if (f !== undefined && x >= 0 && x < width && y >= 0 && y < height) cityHolders.set(y * width + x, f);
         }
         poolAlliedHolds(grid, alliances, priorCellCtrl, injections, cityHolders);
@@ -2587,15 +2725,17 @@ export function* frontlineAndSupplyPieces(
       //    Active when within 1.6 * R_u of friendly units (bridging adjacent brigades)
       //    or >= 5 of 8 land neighbors controlled by f near active fronts (>= 6 unconditionally for pinholes).
       if (numFactions > 1) {
+        const held = factions.map((fid) => grid.weights[fid]);
         const snapshotWeights = new Float64Array(numFactions * total);
         const cellCtrl = new Int16Array(total).fill(-1);
+        const isFullyHeld = new Uint8Array(total);
 
         for (let idx = 0; idx < total; idx++) {
           if (landMask[idx] !== 1) continue;
           let bestF = 0;
           let bestW = -1;
           for (let f = 0; f < numFactions; f++) {
-            const w = grid.weights[factions[f]][idx];
+            const w = held[f][idx];
             snapshotWeights[f * total + idx] = w;
             if (w > bestW) {
               bestW = w;
@@ -2603,69 +2743,60 @@ export function* frontlineAndSupplyPieces(
             }
           }
           cellCtrl[idx] = bestF;
+          if (bestW >= 1 - MIN_GAP) isFullyHeld[idx] = 1;
+        }
+
+        // What everyone on the same side holds together
+        const heldBySide = new Map<readonly number[], Float64Array>();
+        for (const allies of new Set(alliesOf)) {
+          const together = new Float64Array(total);
+          for (const f of allies) {
+            for (let idx = 0; idx < total; idx++) together[idx] += snapshotWeights[f * total + idx];
+          }
+          heldBySide.set(allies, together);
         }
 
         const sealRate = Math.min(0.32, 0.075 * dt);
+        const neighborsBySide = new Uint8Array(numFactions);
+        const gapHolders = new Map<readonly number[], number>();
         for (let y = 0; y < height; y++) {
           for (let x = 0; x < width; x++) {
             const idx = y * width + x;
             if (landMask[idx] !== 1) continue;
 
+            const curCellCtrlF = cellCtrl[idx];
             let landNeighbors = 0;
+            neighborsBySide.fill(0);
             for (let d = 0; d < 8; d++) {
               const nx = x + NEIGHBOR_DX[d];
               const ny = y + NEIGHBOR_DY[d];
               if (nx >= 0 && nx < width && ny >= 0 && ny < height && landMask[ny * width + nx] === 1) {
                 landNeighbors++;
+                neighborsBySide[sides[cellCtrl[ny * width + nx]]]++;
               }
             }
             if (landNeighbors === 0) continue;
+            // Far from the front there is no gap to close
+            if (isFullyHeld[idx] === 1 && neighborsBySide[sides[curCellCtrlF]] === landNeighbors) continue;
 
             let modified = false;
-            const curCellCtrlF = cellCtrl[idx];
+            gapHolders.clear();
             for (let f = 0; f < numFactions; f++) {
-              if (curCellCtrlF >= 0 && factionAtWarMatrix[f * numFactions + curCellCtrlF] === 0) {
+              if (factionAtWarMatrix[f * numFactions + curCellCtrlF] === 0) {
                 continue;
               }
+              const ctrlNeighbors = neighborsBySide[sides[f]];
+              if (ctrlNeighbors < Math.min(2, landNeighbors)) continue;
+
               // Allies close gaps together, on behalf of the one who has (or would get) the cell
               const allies = alliesOf[f];
-              if (allies.length > 1 && f !== findGapHolder(allies, idx, cellCtrl, snapshotWeights, width, height)) {
-                continue;
-              }
-              const cellPt = {
-                lon: minLon + (x + 0.5) * meta.dLon,
-                lat: minLat + (y + 0.5) * meta.dLat,
-              };
-              if (
-                cid !== factions[f] &&
-                state.nations[cid]?.alive !== false &&
-                state.nations[cid]?.puppetOf !== factions[f] &&
-                areInHostilities(state, factions[f], cid) &&
-                !canEnterHostileLandAtPoint(state, factions[f], cid, cellPt)
-              ) {
-                continue;
-              }
-              if (curCellCtrlF >= 0 && curCellCtrlF !== f) {
-                const ownerFid = factions[curCellCtrlF];
-                if (
-                  state.nations[ownerFid]?.alive !== false &&
-                  !areAtFullWar(state, factions[f], ownerFid) &&
-                  !canEnterHostileLandAtPoint(state, factions[f], ownerFid, cellPt)
-                ) {
-                  continue;
+              if (allies.length > 1) {
+                let holder = gapHolders.get(allies);
+                if (holder === undefined) {
+                  holder = findGapHolder(allies, idx, cellCtrl, snapshotWeights, width, height);
+                  gapHolders.set(allies, holder);
                 }
-              }
-              let ctrlNeighbors = 0;
-              let sumNeighborW = 0;
-
-              for (let d = 0; d < 8; d++) {
-                const nx = x + NEIGHBOR_DX[d];
-                const ny = y + NEIGHBOR_DY[d];
-                if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
-                const nIdx = ny * width + nx;
-                if (landMask[nIdx] !== 1) continue;
-                if (sides[cellCtrl[nIdx]] === sides[f]) ctrlNeighbors++;
-                for (const ally of allies) sumNeighborW += snapshotWeights[ally * total + nIdx];
+                if (f !== holder) continue;
               }
 
               let unitCount = 0;
@@ -2681,6 +2812,41 @@ export function* frontlineAndSupplyPieces(
 
               if (!eligible) continue;
 
+              const cellPt = {
+                lon: lines.lonOf(x),
+                lat: lines.latOf(y),
+              };
+              if (
+                cid !== factions[f] &&
+                state.nations[cid]?.alive !== false &&
+                state.nations[cid]?.puppetOf !== factions[f] &&
+                areInHostilities(state, factions[f], cid) &&
+                !canEnterHostileLandAtPoint(state, factions[f], cid, cellPt)
+              ) {
+                continue;
+              }
+              if (curCellCtrlF !== f) {
+                const ownerFid = factions[curCellCtrlF];
+                if (
+                  state.nations[ownerFid]?.alive !== false &&
+                  !areAtFullWar(state, factions[f], ownerFid) &&
+                  !canEnterHostileLandAtPoint(state, factions[f], ownerFid, cellPt)
+                ) {
+                  continue;
+                }
+              }
+
+              const heldTogether = heldBySide.get(allies)!;
+              let sumNeighborW = 0;
+              for (let d = 0; d < 8; d++) {
+                const nx = x + NEIGHBOR_DX[d];
+                const ny = y + NEIGHBOR_DY[d];
+                if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
+                const nIdx = ny * width + nx;
+                if (landMask[nIdx] !== 1) continue;
+                sumNeighborW += heldTogether[nIdx];
+              }
+
               // Respect uncaptured enemy urban hold anchors unless directly overwhelmed.
               let hostileAnchor = 0;
               for (let o = 0; o < numFactions; o++) {
@@ -2689,10 +2855,10 @@ export function* frontlineAndSupplyPieces(
               if (hostileAnchor > ownPush + 0.15) continue;
 
               const avgW = sumNeighborW / landNeighbors;
-              const curW = grid.weights[factions[f]][idx];
-              if (avgW > curW + 1e-4) {
+              const curW = held[f][idx];
+              if (avgW > curW + MIN_GAP) {
                 const delta = sealRate * (avgW - curW);
-                grid.weights[factions[f]][idx] = curW + delta;
+                held[f][idx] = curW + delta;
                 if (delta > maxShift) maxShift = delta;
                 modified = true;
               }
@@ -2701,12 +2867,12 @@ export function* frontlineAndSupplyPieces(
             if (modified) {
               let sumW = 0;
               for (let f = 0; f < numFactions; f++) {
-                sumW += grid.weights[factions[f]][idx];
+                sumW += held[f][idx];
               }
               if (sumW > 1e-8) {
                 const inv = 1.0 / sumW;
                 for (let f = 0; f < numFactions; f++) {
-                  grid.weights[factions[f]][idx] *= inv;
+                  held[f][idx] *= inv;
                 }
               }
             }
@@ -2925,8 +3091,8 @@ export function* frontlineAndSupplyPieces(
         for (let p = 0; p < placements.length; p++) {
           const pl = placements[p];
           if (!areFriendlyForSupply(state, comp.factionId, pl.creditFactionId)) continue;
-          const ux = clamp(Math.floor((normalizeLon(pl.unit.pos.lon) - grid.minLon) / meta.dLon), 0, grid.width - 1);
-          const uy = clamp(Math.floor((pl.unit.pos.lat - grid.minLat) / meta.dLat), 0, grid.height - 1);
+          const ux = clamp(meta.lines.colAt(normalizeLon(pl.unit.pos.lon)), 0, grid.width - 1);
+          const uy = clamp(meta.lines.rowAt(pl.unit.pos.lat), 0, grid.height - 1);
           const uComp = decomp.cellCompId[uy * grid.width + ux];
           if (uComp === comp.id) {
             hasDefender = true;
@@ -2935,8 +3101,8 @@ export function* frontlineAndSupplyPieces(
           // Also check within 55 km of any cell in the pocket.
           for (let k = 0; k < comp.cells.length; k++) {
             const idx = comp.cells[k];
-            const lon = grid.minLon + ((idx % grid.width) + 0.5) * meta.dLon;
-            const lat = grid.minLat + (Math.floor(idx / grid.width) + 0.5) * meta.dLat;
+            const lon = meta.lines.lonOf(idx % grid.width);
+            const lat = meta.lines.latOf(Math.floor(idx / grid.width));
             if (fastTangentKm(pl.unit.pos.lon, pl.unit.pos.lat, lon, lat) < 55) {
               hasDefender = true;
               break;
@@ -3285,8 +3451,8 @@ function supplyUnits(state: GameState, supplyDt: number, scene: SupplyScene): vo
           }
         }
       } else {
-        const ux = clamp(Math.floor((normalizeLon(u.pos.lon) - grid.minLon) / meta.dLon), 0, grid.width - 1);
-        const uy = clamp(Math.floor((u.pos.lat - grid.minLat) / meta.dLat), 0, grid.height - 1);
+        const ux = clamp(meta.lines.colAt(normalizeLon(u.pos.lon)), 0, grid.width - 1);
+        const uy = clamp(meta.lines.rowAt(u.pos.lat), 0, grid.height - 1);
 
         // Check cell under unit plus immediate 8-neighbors so frontline attackers touching their own line stay supplied.
         for (let dy = -1; dy <= 1; dy++) {
@@ -3544,12 +3710,14 @@ export function getCoreLandHeldRatio(state: GameState, countryId: NationId): num
   const coreArr = weights[countryId];
   if (!coreArr) return 0.0;
 
+  const { cellShare } = getGridLines(grid);
   let landCount = 0;
   let heldCount = 0;
 
   for (let idx = 0; idx < total; idx++) {
     if (landMask[idx] !== 1) continue;
-    landCount++;
+    const share = cellShare?.[idx] ?? 1;
+    landCount += share;
 
     const coreW = coreArr[idx];
     let highest = true;
@@ -3561,7 +3729,7 @@ export function getCoreLandHeldRatio(state: GameState, countryId: NationId): num
         break;
       }
     }
-    if (highest) heldCount++;
+    if (highest) heldCount += share;
   }
 
   return landCount > 0 ? heldCount / landCount : 1.0;

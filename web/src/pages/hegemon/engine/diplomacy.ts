@@ -39,6 +39,7 @@ import {
   transferGridControl,
 } from "./frontline";
 import { bearingRad, clamp, clampLat, destinationGeo, haversineKm, normalizeLon } from "./geo";
+import { getGridLines } from "./grid-lines";
 import {
   canLandUnitEnterPoint,
   getCountryAtPoint,
@@ -2265,8 +2266,7 @@ function resolvePeaceDealInternal(
         if (!grid.weights[victor.id]) grid.weights[victor.id] = new Array<number>(total).fill(0);
         if (!grid.weights[loser.id]) grid.weights[loser.id] = new Array<number>(total).fill(0);
 
-        const dLon = (grid.maxLon - grid.minLon) / grid.width;
-        const dLat = (grid.maxLat - grid.minLat) / grid.height;
+        const lines = getGridLines(grid);
 
         // Ensure cells directly beneath victor ground maneuver units inside loser's borders count as occupied
         for (const u of Object.values(state.units)) {
@@ -2281,11 +2281,11 @@ function resolvePeaceDealInternal(
             continue;
           }
           for (let y = 0; y < grid.height; y++) {
-            const cLat = grid.minLat + (y + 0.5) * dLat;
+            const cLat = lines.latOf(y);
             for (let x = 0; x < grid.width; x++) {
               const idx = y * grid.width + x;
               if (grid.landMask[idx] !== 1) continue;
-              const cLon = grid.minLon + (x + 0.5) * dLon;
+              const cLon = lines.lonOf(x);
               if (haversineKm(u.pos, { lon: cLon, lat: cLat }) <= 48) {
                 grid.weights[victor.id][idx] = Math.max(grid.weights[victor.id][idx], 0.55);
               }
@@ -2297,11 +2297,11 @@ function resolvePeaceDealInternal(
         for (const city of Object.values(state.cities)) {
           if (city.countryId !== loser.id || city.controllerId !== victor.id) continue;
           for (let y = 0; y < grid.height; y++) {
-            const cLat = grid.minLat + (y + 0.5) * dLat;
+            const cLat = lines.latOf(y);
             for (let x = 0; x < grid.width; x++) {
               const idx = y * grid.width + x;
               if (grid.landMask[idx] !== 1) continue;
-              const cLon = grid.minLon + (x + 0.5) * dLon;
+              const cLon = lines.lonOf(x);
               if (haversineKm(city.pos, { lon: cLon, lat: cLat }) <= 48) {
                 grid.weights[victor.id][idx] = Math.max(grid.weights[victor.id][idx], 0.65);
               }
@@ -2335,8 +2335,8 @@ function resolvePeaceDealInternal(
         // Flip ONLY loser cities standing inside victor's annexed cells (or >= 55% besieged by victor)
         for (const city of Object.values(state.cities)) {
           if (city.controllerId !== loser.id) continue;
-          const cx = clamp(Math.floor((city.pos.lon - grid.minLon) / dLon), 0, grid.width - 1);
-          const cy = clamp(Math.floor((city.pos.lat - grid.minLat) / dLat), 0, grid.height - 1);
+          const cx = clamp(lines.colAt(city.pos.lon), 0, grid.width - 1);
+          const cy = clamp(lines.rowAt(city.pos.lat), 0, grid.height - 1);
           const cellOwnedByVictor = (grid.weights[victor.id][cy * grid.width + cx] ?? 0) >= 0.5;
           if (
             cellOwnedByVictor ||
@@ -2614,18 +2614,17 @@ function freezeBilateralFrontlineBorders(state: GameState, aId: NationId, bId: N
     if (!grid.weights[hostCid]) grid.weights[hostCid] = new Array<number>(total).fill(0);
     if (!grid.weights[occCid]) grid.weights[occCid] = new Array<number>(total).fill(0);
 
-    const dLon = (grid.maxLon - grid.minLon) / grid.width;
-    const dLat = (grid.maxLat - grid.minLat) / grid.height;
+    const lines = getGridLines(grid);
 
     // Stamp cells directly beneath occupier's ground maneuver units standing inside `hostCid`
     for (const u of occupierUnitsInHost) {
       for (let y = 0; y < grid.height; y++) {
-        const cLat = grid.minLat + (y + 0.5) * dLat;
+        const cLat = lines.latOf(y);
         if (Math.abs(cLat - u.pos.lat) > 0.55) continue;
         for (let x = 0; x < grid.width; x++) {
           const idx = y * grid.width + x;
           if (grid.landMask[idx] !== 1) continue;
-          const cLon = grid.minLon + (x + 0.5) * dLon;
+          const cLon = lines.lonOf(x);
           if (haversineKm(u.pos, { lon: cLon, lat: cLat }) <= 46) {
             grid.weights[occCid][idx] = Math.max(grid.weights[occCid][idx], 0.55);
           }
@@ -2636,12 +2635,12 @@ function freezeBilateralFrontlineBorders(state: GameState, aId: NationId, bId: N
     // Stamp cells around any `hostCid` cities already controlled by `occCid`
     for (const city of occupierCitiesInHost) {
       for (let y = 0; y < grid.height; y++) {
-        const cLat = grid.minLat + (y + 0.5) * dLat;
+        const cLat = lines.latOf(y);
         if (Math.abs(cLat - city.pos.lat) > 0.55) continue;
         for (let x = 0; x < grid.width; x++) {
           const idx = y * grid.width + x;
           if (grid.landMask[idx] !== 1) continue;
-          const cLon = grid.minLon + (x + 0.5) * dLon;
+          const cLon = lines.lonOf(x);
           if (haversineKm(city.pos, { lon: cLon, lat: cLat }) <= 46) {
             grid.weights[occCid][idx] = Math.max(grid.weights[occCid][idx], 0.65);
           }
@@ -2682,8 +2681,8 @@ function freezeBilateralFrontlineBorders(state: GameState, aId: NationId, bId: N
     for (const city of Object.values(state.cities)) {
       if (city.countryId !== hostCid || city.controllerId === occCid) continue;
       if (city.controllerId !== hostCid) continue;
-      const cx = clamp(Math.floor((city.pos.lon - grid.minLon) / dLon), 0, grid.width - 1);
-      const cy = clamp(Math.floor((city.pos.lat - grid.minLat) / dLat), 0, grid.height - 1);
+      const cx = clamp(lines.colAt(city.pos.lon), 0, grid.width - 1);
+      const cy = clamp(lines.rowAt(city.pos.lat), 0, grid.height - 1);
       if ((grid.weights[occCid][cy * grid.width + cx] ?? 0) >= 0.5) {
         city.controllerId = occCid;
         city.siegeProgress = 0;

@@ -40,6 +40,7 @@ import {
   slerpGeo,
   stepTowardGeo,
 } from "./geo";
+import { getGridLines } from "./grid-lines";
 import {
   canCrossLandTransition,
   canLandUnitEnterPoint,
@@ -972,11 +973,13 @@ function computeCoreHeldRatio(state: GameState, nationId: NationId): { vpRatio: 
   let landRatio = vpRatio;
   const grid = state.occupationGrids[nationId];
   if (grid && grid.landMask.length > 0) {
+    const { cellShare } = getGridLines(grid);
     let totalLand = 0;
     let heldLand = 0;
     for (let i = 0; i < grid.landMask.length; i++) {
       if (grid.landMask[i] !== 1) continue;
-      totalLand += 1;
+      const share = cellShare?.[i] ?? 1;
+      totalLand += share;
       let bestFaction: NationId = nationId;
       let bestW = -1;
       for (const f of grid.factions) {
@@ -988,7 +991,7 @@ function computeCoreHeldRatio(state: GameState, nationId: NationId): { vpRatio: 
       }
       const controller = bestW > 0 ? bestFaction : nationId;
       if (controller === nationId || areAllied(state, nationId, controller)) {
-        heldLand += 1;
+        heldLand += share;
       }
     }
     if (totalLand > 0) {
@@ -2235,9 +2238,11 @@ function evaluateCapitulations(state: GameState, candidateVictimIds: Set<NationI
     const landCellsByEnemy = new Map<NationId, number>();
     if (occGrid) {
       const total = occGrid.width * occGrid.height;
+      const { cellShare } = getGridLines(occGrid);
       for (let idx = 0; idx < total; idx++) {
         if (occGrid.landMask[idx] !== 1) continue;
-        totalGridLand++;
+        const share = cellShare?.[idx] ?? 1;
+        totalGridLand += share;
         let bestF = victimId;
         let bestW = occGrid.weights[victimId]?.[idx] ?? 0;
         for (const fid of occGrid.factions) {
@@ -2248,7 +2253,7 @@ function evaluateCapitulations(state: GameState, candidateVictimIds: Set<NationI
           }
         }
         if (bestF !== victimId) {
-          landCellsByEnemy.set(bestF, (landCellsByEnemy.get(bestF) ?? 0) + 1);
+          landCellsByEnemy.set(bestF, (landCellsByEnemy.get(bestF) ?? 0) + share);
         }
       }
     }

@@ -456,6 +456,9 @@ export interface SerializedOccupationGrid {
   maxLon: number;
   minLat: number;
   maxLat: number;
+  /** Edges of the columns and rows, west to east and south to north. Left out when they are all the same size. */
+  lonLines?: number[];
+  latLines?: number[];
   landMask: number[]; // 0 or 1
   factions: NationId[];
   weights: Record<NationId, number[]>; // Float weights per cell

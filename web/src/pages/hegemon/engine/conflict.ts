@@ -8,6 +8,7 @@ import {
   pointInMultiPolygon,
   slerpGeo,
 } from "./geo";
+import { getGridLines } from "./grid-lines";
 import { getStableStretch, type StableStretch } from "./stable-borders";
 import { quoteTradeDeal } from "./trade";
 import type {
@@ -2101,11 +2102,13 @@ export function getNationWarLossStatus(
   let landRatio = vpRatio;
   const grid = state.occupationGrids[nationId];
   if (grid && grid.landMask.length > 0) {
+    const { cellShare } = getGridLines(grid);
     let totalLand = 0;
     let heldLand = 0;
     for (let i = 0; i < grid.landMask.length; i++) {
       if (grid.landMask[i] !== 1) continue;
-      totalLand += 1;
+      const share = cellShare?.[i] ?? 1;
+      totalLand += share;
       let bestFaction: NationId = nationId;
       let bestW = -1;
       for (const f of grid.factions) {
@@ -2116,7 +2119,7 @@ export function getNationWarLossStatus(
         }
       }
       if (bestFaction === nationId || areAlliedOrPartner(state, nationId, bestFaction)) {
-        heldLand += 1;
+        heldLand += share;
       }
     }
     if (totalLand > 0) landRatio = heldLand / totalLand;
@@ -2384,11 +2387,13 @@ export function computeOccupiedTerritoryShare(
   const grid = state.occupationGrids[hostCountryId];
   if (grid && grid.landMask.length > 0 && grid.weights[occupierId]) {
     const occW = grid.weights[occupierId];
+    const { cellShare } = getGridLines(grid);
     let totalLand = 0;
     let occLand = 0;
     for (let i = 0; i < grid.landMask.length; i++) {
       if (grid.landMask[i] !== 1) continue;
-      totalLand += 1;
+      const share = cellShare?.[i] ?? 1;
+      totalLand += share;
       const w = occW[i] ?? 0;
       if (w < 0.38) continue;
       let bestW = w;
@@ -2399,7 +2404,7 @@ export function computeOccupiedTerritoryShare(
           break;
         }
       }
-      if (bestW === w) occLand += 1;
+      if (bestW === w) occLand += share;
     }
     if (totalLand > 0) {
       landShare = occLand / totalLand;
