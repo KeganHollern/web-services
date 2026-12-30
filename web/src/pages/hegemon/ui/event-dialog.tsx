@@ -143,6 +143,7 @@ function doesPlayerHoldEnemyLandOrCity(state: GameState, enemyId: string): boole
 
 export function EventDialog({ state, onCommand }: EventDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const defaultAnswerRef = useRef<HTMLButtonElement>(null);
   const titleId = useId();
 
   const activePeaceDeal: PendingPeaceDeal | null =
@@ -154,7 +155,8 @@ export function EventDialog({ state, onCommand }: EventDialogProps) {
     ? state.activeEvents.find((ev) => ev.targetNationId === state.playerNationId) ?? null
     : null;
 
-  const shouldBeOpen = Boolean(activePeaceDeal || activeEvent);
+  const popupId = activePeaceDeal?.id ?? activeEvent?.uid ?? null;
+  const shouldBeOpen = popupId !== null;
 
   // Runs after every render and whenever the browser closes the dialog by itself (Chrome does on a repeated Esc),
   // so it stays open for exactly as long as something is waiting for an answer
@@ -164,12 +166,19 @@ export function EventDialog({ state, onCommand }: EventDialogProps) {
     if (shouldBeOpen) {
       if (!dialog.open) {
         dialog.showModal();
+        defaultAnswerRef.current?.focus();
       }
     } else if (dialog.open) {
       dialog.close();
     }
   };
   useEffect(syncOpenState);
+
+  // Space and Enter press the focused button, so each popup starts on its default answer, like "Keep Fighting".
+  // `autoFocus` can't do this: React applies it while the dialog is still closed, and the browser then picks the first button.
+  useEffect(() => {
+    if (popupId !== null) defaultAnswerRef.current?.focus();
+  }, [popupId]);
 
   const listPeaceOptions = (): ReadonlyArray<PeaceSettlementOption> => {
     if (!activePeaceDeal) return [];
@@ -238,7 +247,7 @@ export function EventDialog({ state, onCommand }: EventDialogProps) {
                   key={opt.id}
                   type="button"
                   className="heg-option-card"
-                  autoFocus={opt.id === "CONTINUE_WAR"}
+                  ref={opt.id === "CONTINUE_WAR" ? defaultAnswerRef : undefined}
                   aria-disabled={isLocked || undefined}
                   onClick={() => {
                     if (isLocked) return;
@@ -288,7 +297,6 @@ export function EventDialog({ state, onCommand }: EventDialogProps) {
           <div className="heg-dialog-options">
             {activeEvent.options.map((opt) => {
               const isLocked = Boolean(opt.lockedReason);
-              const isDefault = opt.id === activeEvent.defaultOptionId;
               const pills = opt.badges.slice(0, 2);
 
               return (
@@ -296,7 +304,7 @@ export function EventDialog({ state, onCommand }: EventDialogProps) {
                   key={opt.id}
                   type="button"
                   className="heg-option-card"
-                  autoFocus={isDefault && !isLocked}
+                  ref={opt.id === activeEvent.defaultOptionId ? defaultAnswerRef : undefined}
                   aria-disabled={isLocked || undefined}
                   title={opt.lockedReason}
                   onClick={() => {
