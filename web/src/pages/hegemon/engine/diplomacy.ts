@@ -62,11 +62,14 @@ import {
   describeOffer,
   describeTradeDeal,
   getTradeDeal,
+  holdTradeOffers,
   imposeTribute,
   flipQuote,
+  mayOfferTradeToPlayer,
   quoteTradeDeal,
   RESOURCE_LABEL,
   signTradeDeal,
+  TRADE_OFFER_GAP_DAYS,
 } from "./trade";
 import type {
   ActivePopupEvent,
@@ -4329,11 +4332,7 @@ export function executeDiploCommand(
       if (areHostileOrAtWar(state, actorId, targetId)) return;
       // AI proposing trade pact to player -> push explicit Accept/Decline popup!
       if (targetId === state.playerNationId) {
-        const propCdKey = `pact_prop_to_${targetId}`;
-        const propCd = actor.flags[propCdKey];
-        if (propCd?.value && (propCd.expiresOnDay === undefined || state.day < propCd.expiresOnDay)) {
-          return;
-        }
+        if (!mayOfferTradeToPlayer(state, actor)) return;
         const alreadyOpen = state.activeEvents.some(
           (ev) =>
             ev.eventId === "DIPLO_PROPOSAL_PACT" &&
@@ -4348,11 +4347,7 @@ export function executeDiploCommand(
 
         actor.politicalPower -= ppCost;
         ensureEdge(state, actorId, targetId).cooldownUntilTick = stdCooldownTicks;
-        actor.flags[propCdKey] = {
-          value: true,
-          setOnDay: state.day,
-          expiresOnDay: state.day + 60,
-        };
+        holdTradeOffers(state, actor, TRADE_OFFER_GAP_DAYS);
         state.activeEvents.push({
           uid: `evt_pact_prop_${actorId}_${state.tick}`,
           eventId: "DIPLO_PROPOSAL_PACT",
@@ -4379,7 +4374,7 @@ export function executeDiploCommand(
               id: "DECLINE_PACT",
               label: "Decline",
               subtext: `Keep our ${youGive} a day at home.`,
-              badges: [{ text: "No Change", tone: "neutral" }],
+              badges: [{ text: "No New Offer for a Year", tone: "neutral" }],
             },
           ],
           context: {

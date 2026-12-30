@@ -31,7 +31,14 @@ import { addNationModifier, shockSpotPrice } from "./modifiers";
 import { isPointOnLand, snapToNearestOcean, snapToNearestPermittedLand } from "./nav";
 import { adjustOccupationResistance } from "./occupation";
 import { nextRandom } from "./prng";
-import { breakTradeDeal, describeTradeDeal, signTradeDeal, type TradeQuote } from "./trade";
+import {
+  breakTradeDeal,
+  DECLINED_TRADE_OFFER_GAP_DAYS,
+  describeTradeDeal,
+  holdTradeOffers,
+  signTradeDeal,
+  type TradeQuote,
+} from "./trade";
 import type {
   ActivePopupEvent,
   BilateralEdge,
@@ -3934,6 +3941,7 @@ function applyPopupOptionResolution(state: GameState, popup: ActivePopupEvent, o
         );
       }
     } else {
+      if (sender) holdTradeOffers(state, sender, DECLINED_TRADE_OFFER_GAP_DAYS);
       pushNewsWire(
         state,
         "WIRE",

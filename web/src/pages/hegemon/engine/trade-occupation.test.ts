@@ -208,6 +208,40 @@ describe("trade deals", () => {
     });
   });
 
+  it("waits a year before a country the player turned down may offer again", () => {
+    const state = germanyAndPoland("POL");
+    const offer = () => {
+      state.nations.DEU.relations.POL.cooldownUntilTick = 0;
+      state.nations.DEU.politicalPower = 200;
+      applyGameCommand(state, "DEU", { type: "DIPLO_ACTION", targetNationId: "POL", action: "SIGN_RESOURCE_PACT" });
+      return state.activeEvents.find((ev) => ev.eventId === "DIPLO_PROPOSAL_PACT");
+    };
+    for (const nation of Object.values(state.nations)) {
+      if (nation.id !== "DEU" && nation.id !== "POL") setNet(state, nation.id, { ENG: 0, MIN: 0, CHIP: 0 });
+    }
+    state.nations.DEU.stockpile = { ENG: 5000, MIN: 40, CHIP: 200 };
+    const popup = offer()!;
+    state.day += 2;
+    const declinedOn = state.day;
+    applyGameCommand(state, "POL", { type: "RESOLVE_EVENT", eventUid: popup.uid, optionId: "DECLINE_PACT" });
+
+    state.day = declinedOn + 364;
+    expect(offer()).toBeUndefined();
+    expect(evaluateTradeDeals(state, state.nations.DEU)).toBeNull();
+    state.day = declinedOn + 365;
+    expect(evaluateTradeDeals(state, state.nations.DEU)).toMatchObject({ targetNationId: "POL" });
+    expect(offer()).toBeDefined();
+  });
+
+  it("lets the player propose a deal to a country they turned down", () => {
+    const state = germanyAndPoland("POL");
+    applyGameCommand(state, "DEU", { type: "DIPLO_ACTION", targetNationId: "POL", action: "SIGN_RESOURCE_PACT" });
+    const popup = state.activeEvents.find((ev) => ev.eventId === "DIPLO_PROPOSAL_PACT")!;
+    applyGameCommand(state, "POL", { type: "RESOLVE_EVENT", eventUid: popup.uid, optionId: "DECLINE_PACT" });
+    applyGameCommand(state, "POL", { type: "DIPLO_ACTION", targetNationId: "DEU", action: "SIGN_RESOURCE_PACT" });
+    expect(state.nations.POL.relations.DEU.tradeDeal).toBeDefined();
+  });
+
   it("makes tribute one-way and ends any deal when war breaks out", () => {
     const state = germanyAndPoland();
     expect(imposeTribute(state, "DEU", "POL")?.resource).toBe("MIN");

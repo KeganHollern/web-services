@@ -7,6 +7,29 @@ const OFFER_SHARE = 0.5;
 /** Smallest daily amount worth a deal. */
 export const MIN_DEAL_AMOUNT = 0.5;
 
+/** Days before a country may send the player another trade offer. */
+export const TRADE_OFFER_GAP_DAYS = 60;
+/** The same after the player turned one down. */
+export const DECLINED_TRADE_OFFER_GAP_DAYS = 365;
+
+function getOfferFlagKey(playerId: NationId): string {
+  return `pact_prop_to_${playerId}`;
+}
+
+/** Keeps `sender` from sending the player a trade offer for `days`. The player can still propose one. */
+export function holdTradeOffers(state: GameState, sender: NationState, days: number): void {
+  sender.flags[getOfferFlagKey(state.playerNationId)] = {
+    value: true,
+    setOnDay: state.day,
+    expiresOnDay: state.day + days,
+  };
+}
+
+export function mayOfferTradeToPlayer(state: GameState, sender: NationState): boolean {
+  const held = sender.flags[getOfferFlagKey(state.playerNationId)];
+  return !held?.value || (held.expiresOnDay !== undefined && state.day >= held.expiresOnDay);
+}
+
 export const RESOURCE_LABEL: Readonly<Record<ResourceKey, string>> = {
   ENG: "Oil",
   MIN: "Minerals",

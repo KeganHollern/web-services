@@ -1,5 +1,5 @@
 import { evaluateDiploProposalAcceptance } from "./conflict";
-import { getTradeOffer, quoteTradeDeal } from "./trade";
+import { getTradeOffer, mayOfferTradeToPlayer, quoteTradeDeal } from "./trade";
 import type { GameCommand, GameState, NationId, NationState, ResourceKey } from "./types";
 
 const RESOURCE_KEYS: readonly ResourceKey[] = ["ENG", "MIN", "CHIP"];
@@ -39,10 +39,7 @@ function findSeller(state: GameState, nation: NationState, needed: ResourceKey):
     if (!peer.alive || peer.id === nation.id) continue;
     const edge = nation.relations[peer.id];
     if (edge?.tradeDeal || (edge?.cooldownUntilTick ?? 0) > state.tick) continue;
-    if (peer.id === state.playerNationId) {
-      const asked = nation.flags[`pact_prop_to_${peer.id}`];
-      if (asked?.value && (asked.expiresOnDay === undefined || state.day < asked.expiresOnDay)) continue;
-    }
+    if (peer.id === state.playerNationId && !mayOfferTradeToPlayer(state, nation)) continue;
     const quote = quoteTradeDeal(state, nation.id, peer.id, needed);
     if (!quote.ok || quote.gets.amount <= bestAmount) continue;
     if (!evaluateDiploProposalAcceptance(state, nation.id, peer.id, "TRADE_PACT", needed).accept) continue;
